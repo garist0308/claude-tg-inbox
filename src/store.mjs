@@ -1,7 +1,8 @@
 // Состояние на файлах: одна задача — один JSON, который человек может открыть
 // и починить руками. Базы нет и не будет.
 //
-// Запись всегда идёт через atomicWriteJson: сначала <путь>.tmp, потом rename.
+// Запись всегда идёт через atomicWriteJson: сначала <путь>.<уникальный>.tmp,
+// потом rename.
 // rename на одной файловой системе атомарен, поэтому демон, убитый на полуслове,
 // не оставляет после себя полузаписанную задачу.
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
@@ -65,7 +66,11 @@ import { OFFSET_PATH, TASKS_DIR } from './paths.mjs';
  * @returns {Promise<void>}
  */
 export async function atomicWriteJson(path, data) {
-  const tmpPath = `${path}.tmp`;
+  // Суффикс уникален на вызов: два параллельных writeTask для одной задачи
+  // (в демоне приём и раннер крутятся одновременно) иначе писали бы в один и
+  // тот же .tmp и успели бы перемешать содержимое до rename — на диск легла бы
+  // мешанина из двух задач.
+  const tmpPath = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
   await mkdir(dirname(path), { recursive: true });
   // Перевод строки в конце — чтобы файл нормально читался в терминале и diff'ах.
   await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
@@ -100,8 +105,11 @@ export async function readJson(path, fallback) {
  * @returns {Promise<number>}
  */
 export async function readOffset() {
+  // Запасное значение readJson подставляется только на отсутствующем файле,
+  // а файл с литералом null разбирается успешно — поэтому ?. : иначе чтение
+  // .offset у null бросало бы TypeError и демон не поднимался бы вовсе.
   const data = await readJson(OFFSET_PATH, { offset: 0 });
-  return Number.isFinite(data.offset) ? data.offset : 0;
+  return Number.isFinite(data?.offset) ? data.offset : 0;
 }
 
 /**
@@ -157,7 +165,21 @@ export async function listTasks() {
 
   // .json.tmp и прочее мимо фильтра не проходят.
   const names = entries.filter((name) => name.endsWith('.json'));
-  const tasks = await Promise.all(names.map((name) => readJson(join(TASKS_DIR, name), null)));
+  const tasks = await Promise.all(
+    names.map(async (name) => {
+      const path = join(TASKS_DIR, name);
+      try {
+        return await readJson(path, null);
+      } catch (err) {
+        // Один битый файл не должен отнимать у демона все остальные задачи:
+        // жалуемся в stderr и идём дальше. Файл остаётся на диске — его видно
+        // в логе и можно починить руками. readTask(id) при этом по-прежнему
+        // бросает: там спросили конкретную задачу, и ошибку надо показать.
+        console.error(`listTasks: пропускаю битый файл ${path}: ${err.message}`);
+        return null;
+      }
+    }),
+  );
 
   return tasks
     .filter((task) => task !== null)

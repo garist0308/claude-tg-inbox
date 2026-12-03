@@ -132,8 +132,33 @@ test('listTasks returns every task file, empty array when none', async () => {
   assert.equal((await listTasks()).length, 2);
 });
 
+test('listTasks skips a file with broken JSON and returns the rest', async (ctx) => {
+  // console.error здесь ожидаем — заодно и глушим его, чтобы не сорить в вывод тестов
+  const logged = ctx.mock.method(console, 'error', () => {});
+
+  await writeTask(sampleTask({ id: '1', createdAt: '2026-12-03T10:00:00.000Z' }));
+  await writeTask(sampleTask({ id: '3', createdAt: '2026-12-03T12:00:00.000Z' }));
+  writeFileSync(join(TASKS_DIR, '2.json'), '{ "id": "2", "state": "claimed"');
+
+  // одна битая задача не отнимает у вызывающего все остальные
+  assert.deepEqual((await listTasks()).map((t) => t.id), ['1', '3']);
+
+  // и о пропуске сказано в stderr, с путём к файлу
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match(logged.mock.calls[0].arguments[0], /2\.json/);
+
+  // а прямой запрос именно этой задачи по-прежнему бросает, а не отдаёт null
+  await assert.rejects(() => readTask('2'), SyntaxError);
+});
+
 test('readOffset returns 0 when offset.json does not exist', async () => {
   assert.equal(existsSync(OFFSET_PATH), false);
+  assert.equal(await readOffset(), 0);
+});
+
+test('readOffset returns 0 when offset.json holds the literal null', async () => {
+  // null разбирается как валидный JSON, запасное значение readJson не включается
+  writeFileSync(OFFSET_PATH, 'null\n');
   assert.equal(await readOffset(), 0);
 });
 
@@ -156,6 +181,24 @@ test('atomicWriteJson leaves no .tmp file behind on success', async () => {
 
   // readJson отдаёт запасное значение, если файла нет
   assert.deepEqual(await readJson(join(HOME, 'missing.json'), { fallback: true }), { fallback: true });
+});
+
+test('two concurrent atomicWriteJson calls to one path leave one whole file', async () => {
+  const path = join(HOME, 'race.json');
+  // Полезная нагрузка крупная нарочно: на одном фиксированном <путь>.tmp записи
+  // успели бы перемешаться, и JSON.parse ниже увидел бы обрывок.
+  const first = { who: 'first', filler: 'a'.repeat(100_000) };
+  const second = { who: 'second', filler: 'b'.repeat(100_000) };
+
+  await Promise.all([atomicWriteJson(path, first), atomicWriteJson(path, second)]);
+
+  // на месте — ровно один из двух, целиком
+  const loaded = await readJson(path, null);
+  assert.ok(loaded?.who === 'first' || loaded?.who === 'second', `неожиданное содержимое: ${loaded?.who}`);
+  assert.deepEqual(loaded, loaded.who === 'first' ? first : second);
+
+  // и ни одного временного файла после себя
+  assert.deepEqual(readdirSync(HOME).filter((name) => name.endsWith('.tmp')), []);
 });
 
 test('loadConfig returns every field of a well-formed config', () => {

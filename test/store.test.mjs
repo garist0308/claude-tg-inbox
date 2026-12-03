@@ -1,0 +1,180 @@
+// Тесты для paths/config/store.
+//
+// Все они работают в выбрасываемом каталоге: CLAUDE_TG_HOME подменяет ~/.claude-tg,
+// так что настоящее состояние демона и настоящий токен тесты не видят и не трогают.
+import test, { beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const HOME = mkdtempSync(join(tmpdir(), 'claude-tg-test-'));
+process.env.CLAUDE_TG_HOME = HOME;
+
+// Через exit, а не через after(): каталог надо убрать и когда импорт ниже упал,
+// и когда тест бросил на середине, иначе в /tmp копится мусор.
+process.on('exit', () => rmSync(HOME, { recursive: true, force: true }));
+
+// paths.mjs вычисляет каталоги один раз при загрузке, поэтому импортируем
+// модули только после подмены env — статический import отработал бы раньше.
+const { CONFIG_PATH, OFFSET_PATH, TASKS_DIR, HOME: PATHS_HOME } = await import('../src/paths.mjs');
+const { atomicWriteJson, listTasks, readJson, readOffset, readTask, writeOffset, writeTask } =
+  await import('../src/store.mjs');
+const { loadConfig } = await import('../src/config.mjs');
+
+// Чистый лист перед каждым тестом: сам HOME остаётся, всё внутри удаляется.
+beforeEach(() => {
+  for (const entry of readdirSync(HOME)) rmSync(join(HOME, entry), { recursive: true, force: true });
+});
+
+/** Валидный config.json той же формы, что настоящий, но с выдуманными значениями. */
+const VALID_CONFIG = {
+  botToken: 'fake-token-for-tests',
+  botUsername: 'test_bot',
+  chatId: -100500,
+  ownerId: 777,
+  groupTitle: 'Test Group',
+  repoPath: '/tmp/test-repo',
+  pollingTimeoutSec: 30,
+  taskTimeoutSec: 1800,
+  maxTurns: 60,
+  dailyTaskLimit: 40,
+  model: 'opus',
+  maxFileMb: 20,
+};
+
+function writeConfig(config) {
+  writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+}
+
+/** Задача со всеми полями из типажа Task. */
+function sampleTask(over = {}) {
+  return {
+    id: '42',
+    state: 'claimed',
+    chatId: -100500,
+    messageIds: ['42'],
+    mediaGroupId: null,
+    text: 'почини тесты',
+    attachments: [],
+    voiceDate: null,
+    sessionId: null,
+    askMessageId: null,
+    ambiguousResolutions: 0,
+    attempts: 0,
+    createdAt: '2026-12-03T10:00:00.000Z',
+    updatedAt: '2026-12-03T10:00:00.000Z',
+    pendingAmbiguous: null,
+    ...over,
+  };
+}
+
+test('paths puts every state file under CLAUDE_TG_HOME', () => {
+  assert.equal(PATHS_HOME, HOME);
+  for (const p of [CONFIG_PATH, OFFSET_PATH, TASKS_DIR]) {
+    assert.ok(p.startsWith(HOME + '/'), `${p} должен лежать внутри ${HOME}`);
+  }
+});
+
+test('writeTask then readTask round-trips and stamps updatedAt', async () => {
+  const task = sampleTask();
+  await writeTask(task);
+
+  const loaded = await readTask('42');
+  assert.equal(loaded.id, '42');
+  assert.equal(loaded.state, 'claimed');
+  assert.equal(loaded.text, 'почини тесты');
+  assert.deepEqual(loaded.messageIds, ['42']);
+  assert.deepEqual(loaded.attachments, []);
+
+  // createdAt остаётся как был, updatedAt переставлен на now
+  assert.equal(loaded.createdAt, '2026-12-03T10:00:00.000Z');
+  assert.notEqual(loaded.updatedAt, '2026-12-03T10:00:00.000Z');
+  assert.ok(Number.isFinite(Date.parse(loaded.updatedAt)));
+  // и тот же штамп виден в переданном объекте, а не только в файле
+  assert.equal(loaded.updatedAt, task.updatedAt);
+
+  // задачи, которой нет, — null, а не бросок
+  assert.equal(await readTask('999'), null);
+});
+
+test('a task carrying pendingAmbiguous round-trips unchanged', async () => {
+  const pendingAmbiguous = {
+    message: {
+      messageId: '51',
+      chatId: -100500,
+      fromId: 777,
+      date: 1764800000,
+      text: 'а ещё посмотри логи',
+      mediaGroupId: null,
+      replyToMessageId: null,
+      attachment: null,
+    },
+    attachment: { path: '/tmp/test-repo/inbox/51/photo.jpg', kind: 'photo' },
+  };
+  await writeTask(sampleTask({ state: 'asking', askMessageId: '50', pendingAmbiguous }));
+
+  const loaded = await readTask('42');
+  assert.deepEqual(loaded.pendingAmbiguous, pendingAmbiguous);
+});
+
+test('listTasks returns every task file, empty array when none', async () => {
+  assert.deepEqual(await listTasks(), []);
+
+  await writeTask(sampleTask({ id: '2', createdAt: '2026-12-03T11:00:00.000Z' }));
+  await writeTask(sampleTask({ id: '1', createdAt: '2026-12-03T10:00:00.000Z' }));
+
+  // по порядку создания, а не в порядке readdir
+  assert.deepEqual((await listTasks()).map((t) => t.id), ['1', '2']);
+
+  // посторонние файлы в каталоге задачами не считаются
+  writeFileSync(join(TASKS_DIR, 'notes.txt'), 'не задача');
+  assert.equal((await listTasks()).length, 2);
+});
+
+test('readOffset returns 0 when offset.json does not exist', async () => {
+  assert.equal(existsSync(OFFSET_PATH), false);
+  assert.equal(await readOffset(), 0);
+});
+
+test('writeOffset then readOffset round-trips', async () => {
+  await writeOffset(948123456);
+  assert.equal(await readOffset(), 948123456);
+});
+
+test('atomicWriteJson leaves no .tmp file behind on success', async () => {
+  const path = join(HOME, 'thing.json');
+  await atomicWriteJson(path, { a: 1 });
+  assert.deepEqual(await readJson(path, null), { a: 1 });
+  assert.equal(existsSync(`${path}.tmp`), false);
+
+  // пишет и туда, где каталога ещё нет
+  const nested = join(HOME, 'deep', 'nested.json');
+  await atomicWriteJson(nested, { b: 2 });
+  assert.deepEqual(await readJson(nested, null), { b: 2 });
+  assert.equal(existsSync(`${nested}.tmp`), false);
+
+  // readJson отдаёт запасное значение, если файла нет
+  assert.deepEqual(await readJson(join(HOME, 'missing.json'), { fallback: true }), { fallback: true });
+});
+
+test('loadConfig returns every field of a well-formed config', () => {
+  writeConfig(VALID_CONFIG);
+  assert.deepEqual(loadConfig(), VALID_CONFIG);
+});
+
+test('loadConfig throws a clear error when chatId is missing', () => {
+  const { chatId, ...withoutChatId } = VALID_CONFIG;
+  writeConfig(withoutChatId);
+  assert.throws(() => loadConfig(), /chatId/);
+});
+
+test('loadConfig throws when a numeric field is a string', () => {
+  writeConfig({ ...VALID_CONFIG, maxTurns: '60' });
+  assert.throws(() => loadConfig(), /maxTurns/);
+});
+
+test('loadConfig throws a clear error when config.json does not exist', () => {
+  assert.equal(existsSync(CONFIG_PATH), false);
+  assert.throws(() => loadConfig(), /config\.json/);
+});

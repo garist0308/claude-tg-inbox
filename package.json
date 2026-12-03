@@ -1,0 +1,13 @@
+{
+  "name": "claude-tg-inbox",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Автономный приём задач для Claude Code через Telegram-бота",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

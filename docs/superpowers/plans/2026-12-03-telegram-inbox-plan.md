@@ -119,7 +119,15 @@ claude-tg-inbox/
       ambiguousResolutions: number,
       attempts: number,
       createdAt: string,          // ISO
-      updatedAt: string           // ISO
+      updatedAt: string,          // ISO
+      // Set only while state === 'asking' and an unrelated-looking message
+      // arrived with no reply; null otherwise. Carries exactly what Task 3's
+      // createTaskFromMessage() needs, so promoting it to a real new task
+      // (Task 8/9) never re-derives anything from the raw Telegram update.
+      pendingAmbiguous: {
+        message: NormalizedMessage,  // Task 3's shape, verbatim
+        attachment: { path: string, kind: 'photo'|'document'|'voice' } | null
+      } | null
     }
     ```
   - `readTask(id: string): Promise<Task|null>`, `writeTask(task: Task): Promise<void>` (sets `updatedAt`), `listTasks(): Promise<Task[]>`.
@@ -250,6 +258,7 @@ git commit -m "feat: add a minimal Telegram Bot API client"
     3. `msg.mediaGroupId` matches some task's `mediaGroupId` where that task's `state === 'claimed'` → `album` on that task's `id`.
     4. Tasks with `state === 'asking'`: if there is **exactly one**, and its `ambiguousResolutions < ctx.maxAmbiguousResolutions` → `ambiguous` on its `id`. If there is exactly one but it has reached the limit → `new` with `remindTaskId` set to its `id`. If there are zero or two-or-more → `new` with `remindTaskId: null` (two-or-more is intentionally not disambiguated — see spec risk table).
     5. Otherwise → `new` with `remindTaskId: null`.
+  - `createTaskFromMessage(message: NormalizedMessage, attachment: { path: string, kind: 'photo'|'document'|'voice' } | null): Task` — builds a fresh `Task` object (`state: 'claimed'`, `id: message.messageId`, `messageIds: [message.messageId]`, `mediaGroupId: message.mediaGroupId`, `text: message.text`, `attachments: attachment ? [attachment] : []`, `voiceDate: attachment?.kind === 'voice' ? message.date : null`, every other field at its zero value, `pendingAmbiguous: null`). Pure — does not write to disk. This is the **only** place a `Task` is constructed from a message; Task 6 (a brand-new message) and Task 9 (promoting a resolved `pendingAmbiguous`) both call it instead of building the object inline, so the two call sites can never drift apart on what a freshly created task looks like.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -268,6 +277,9 @@ test('an unrelated message with exactly one asking task is ambiguous', () => { /
 test('an unrelated message with two asking tasks is new, not ambiguous', () => { /* ... */ });
 test('an asking task at the ambiguous-resolutions limit produces new with remindTaskId set', () => { /* ... */ });
 test('a plain message with no pending task is new with remindTaskId null', () => { /* ... */ });
+test('createTaskFromMessage sets state claimed, pendingAmbiguous null, and wraps the attachment in a one-item array', () => { /* ... */ });
+test('createTaskFromMessage with no attachment produces an empty attachments array and null voiceDate', () => { /* ... */ });
+test('createTaskFromMessage sets voiceDate from the message date only when the attachment kind is voice', () => { /* ... */ });
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -275,7 +287,7 @@ test('a plain message with no pending task is new with remindTaskId null', () =>
 Run: `node --test test/taskmachine.test.mjs`
 Expected: FAIL
 
-- [ ] **Step 3: Implement `normalizeUpdate` and `classify` in `src/taskmachine.mjs`**
+- [ ] **Step 3: Implement `normalizeUpdate`, `classify`, and `createTaskFromMessage` in `src/taskmachine.mjs`**
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -403,7 +415,7 @@ git commit -m "feat: add a retrying outbox for daemon-originated messages"
 - Test: `test/intake.test.mjs`
 
 **Interfaces:**
-- Consumes: `createBotApi` (Task 2), `classify`/`normalizeUpdate` (Task 3), `store.mjs` (Task 1), `enqueue` (Task 5).
+- Consumes: `createBotApi` (Task 2), `classify`/`normalizeUpdate`/`createTaskFromMessage` (Task 3), `store.mjs` (Task 1), `enqueue` (Task 5).
 - Produces:
   - `runIntakeOnce({ botApi, cfg }): Promise<{ processed: number }>` — one `getUpdates` round and its processing, exposed separately from the infinite loop so it is testable without a sleep/poll.
   - Processing order per raw update, from old to new:
@@ -414,8 +426,8 @@ git commit -m "feat: add a retrying outbox for daemon-originated messages"
        - `ignore` → log and continue.
        - `reply` → load that task, append the message's text/attachments to it, set `state: 'running'`, write it.
        - `album` → load that task, append attachment + merge text (first non-empty caption wins), write it, **do not** change `state`.
-       - `ambiguous` → load that task, leave `state: 'asking'` (Task 8's runner is what actually invokes the resumed classification — intake only records that a candidate answer arrived, via a small `pendingAmbiguous: { messageId, text, attachments }` field added to the `Task` shape here).
-       - `new` → create a fresh `Task` (`state: 'claimed'`), and if `remindTaskId` is set, `enqueue` a one-line reminder referencing the still-pending question.
+       - `ambiguous` → load that task, leave `state: 'asking'` unchanged, set `pendingAmbiguous: { message, attachment }` (the `Task` field defined in Task 1) using this message's own normalized form and the attachment downloaded in step 3, write it. Task 8's runner is what actually invokes the resumed classification — intake only records that a candidate answer arrived.
+       - `new` → `createTaskFromMessage(message, attachment)` (Task 3), write it, and if `remindTaskId` is set, `enqueue` a one-line reminder referencing the still-pending question.
     5. `setMessageReaction('👀')` on the triggering message **after** the task file is written.
     6. Only after all of the above for this update, advance and persist the offset to this update's `update_id + 1`.
 
@@ -429,6 +441,7 @@ test('a second download for the same file does not call botApi.downloadFile agai
 test('an attachment over maxFileMb is rejected with a ❌ reaction and an outbox message, no task created', async () => { /* ... */ });
 test('two album messages across two separate calls to runIntakeOnce merge into one task', async () => { /* call twice with different raw updates sharing media_group_id */ });
 test('a reminder is enqueued when classify returns remindTaskId', async () => { /* ... */ });
+test('an unrelated message while one task is asking sets pendingAmbiguous on that task and leaves its state asking', async () => { /* asserts pendingAmbiguous.message.text and .attachment match the incoming update, task.state is unchanged */ });
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -539,16 +552,16 @@ git commit -m "feat: add the PreToolUse hook that stands in for normal permissio
 **Interfaces:**
 - Consumes: `store.mjs` (Task 1), `buildTaskPrompt`/`buildClassifyPrompt` (Task 4), `parseFinalMarker`/`decideState` (Task 4), `enqueue` (Task 5), `BotApi.setMessageReaction` (Task 2).
 - Produces:
-  - `runOneTask({ task, cfg, botApi, spawnImpl = defaultSpawn }): Promise<Task>` — the whole lifecycle for one `claimed`/`running` task, or the ambiguous-resolution path for a task carrying `pendingAmbiguous` (set by Task 6):
-    1. Build the prompt: `buildClassifyPrompt(task.pendingAmbiguous.text, cfg)` if `task.pendingAmbiguous` is set and `task.sessionId` exists (resume case), else `buildTaskPrompt(task, cfg)` with `claude -p --resume task.sessionId` if `task.sessionId` exists (plain continuation after a reply), else a fresh `claude -p`.
+  - `runOneTask({ task, cfg, botApi, spawnImpl = defaultSpawn }): Promise<{ task: Task, promoted: { message: NormalizedMessage, attachment: object|null } | null }>` — the whole lifecycle for one `claimed`/`running` task, or the ambiguous-resolution path for a task carrying `pendingAmbiguous` (set by Task 6). `promoted` is non-null **only** in the one case where an unrelated message must become its own new task (step 6) — it is what `task.pendingAmbiguous` held, handed back because step 6 clears that field from `task` itself:
+    1. Build the prompt: `buildClassifyPrompt(task.pendingAmbiguous.message.text, cfg)` if `task.pendingAmbiguous` is set and `task.sessionId` exists (resume case), else `buildTaskPrompt(task, cfg)` with `claude -p --resume task.sessionId` if `task.sessionId` exists (plain continuation after a reply), else a fresh `claude -p`.
     2. Spawn via `spawnImpl(args, { cwd: cfg.repoPath, timeout: cfg.taskTimeoutSec * 1000 })` with the fixed flags: `--output-format json --model cfg.model --permission-mode bypassPermissions --settings <repo>/daemon-settings.json --max-turns cfg.maxTurns --add-dir cfg.repoPath`.
-    3. On spawn error/timeout/non-zero exit: `state = 'failed'`, reason from the error; react ❌; `enqueue` the failure text; return.
+    3. On spawn error/timeout/non-zero exit: `state = 'failed'`, reason from the error; react ❌; `enqueue` the failure text; return `{ task, promoted: null }`.
     4. `JSON.parse` stdout; on parse failure: same failed path as Step 3, reason `'bad_output'`.
     5. `marker = parseFinalMarker(parsed.result)`.
-    6. If this was the classification path (`task.pendingAmbiguous` set) **and** `marker.state === 'new_task'`: increment `task.ambiguousResolutions`, clear `task.pendingAmbiguous`, keep `state: 'asking'`, `enqueue` the "понял как новую задачу, а по прошлому вопросу всё ещё жду" note, and the caller (Task 9's daemon loop) is responsible for turning the original incoming message into a brand-new task — `runOneTask` returns the updated asking task plus the raw pending message so the daemon can do that.
-    7. Otherwise: `newState = decideState({ marker, isError: parsed.is_error })`; if `newState === 'asking'`, store `marker.askMessageId` on the task; clear `pendingAmbiguous` if it was set; store `parsed.session_id` on the task.
+    6. If this was the classification path (`task.pendingAmbiguous` set) **and** `marker.state === 'new_task'`: save `const promoted = task.pendingAmbiguous`, increment `task.ambiguousResolutions`, set `task.pendingAmbiguous = null`, keep `state: 'asking'`, `enqueue` the "понял как новую задачу, а по прошлому вопросу всё ещё жду" note, write the task, and return `{ task, promoted }` — Task 9's daemon loop calls `createTaskFromMessage(promoted.message, promoted.attachment)` (Task 3) and writes the result as a brand-new task; `runOneTask` never constructs that new task itself.
+    7. Otherwise: `newState = decideState({ marker, isError: parsed.is_error })`; if `newState === 'asking'`, store `marker.askMessageId` on the task; set `task.pendingAmbiguous = null` if it was set; store `parsed.session_id` on the task.
     8. **Fallback report:** check `LOG_DIR`-adjacent `sent.jsonl` (written by `bin/tg-say.mjs`, Task 9) for any entry with `chatId === cfg.chatId` and a timestamp `>= sessionStartTime`; if none exists, `enqueue({ chatId: cfg.chatId, text: parsed.result })` so the owner still gets a report.
-    9. React on the task's `messageIds` per `newState` (✅/❌/❓), write the task, return it.
+    9. React on the task's `messageIds` per `newState` (✅/❌/❓), write the task, return `{ task, promoted: null }`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -561,8 +574,9 @@ test('a spawn timeout sets state failed with reason timeout', async () => { /* f
 test('non-JSON stdout sets state failed with reason bad_output', async () => { /* ... */ });
 test('when the session sent nothing to the group, runner enqueues the result as a fallback report', async () => { /* fake sent.jsonl reader returns [] */ });
 test('when the session already sent a message, runner does not enqueue a duplicate', async () => { /* fake sent.jsonl reader returns a matching entry */ });
-test('a pendingAmbiguous task with a new_task marker stays asking, increments ambiguousResolutions, clears pendingAmbiguous', async () => { /* ... */ });
-test('a pendingAmbiguous task with a normal done marker clears pendingAmbiguous and resolves like a continuation', async () => { /* ... */ });
+test('a pendingAmbiguous task with a new_task marker stays asking, increments ambiguousResolutions, clears pendingAmbiguous, and returns the cleared value as promoted', async () => { /* assert result.promoted deep-equals the task's original pendingAmbiguous */ });
+test('a pendingAmbiguous task with a normal done marker clears pendingAmbiguous, resolves like a continuation, and returns promoted: null', async () => { /* ... */ });
+test('a normal (non-ambiguous) task run always returns promoted: null', async () => { /* ... */ });
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -603,7 +617,7 @@ git commit -m "feat: run one task per claude -p session and resolve its outcome"
   - `bin/tg-say.mjs <text> [--reply-to <messageId>]`: loads config, sends via `createBotApi(...).sendMessage(cfg.chatId, text, { replyToMessageId })`, appends `{ at: ISOString, chatId, messageId, textPreview: text.slice(0, 80) }` to `LOG_DIR/sent.jsonl`, prints the new `messageId` to stdout as `{"messageId":"..."}`. This is the only way a `claude -p` session talks to the group; it is allowed by the hook (Task 7 only touches Bash/Edit/Write/NotebookEdit/the two `telegram_send_*` MCP tools, never plain `node bin/tg-say.mjs ...` invocations — confirm this is covered by Task 7's rule 1 regexes, which it is, since `tg-say.mjs` matches none of them).
   - `src/daemon.mjs`: wires three loops with `setInterval`-free `while (true)` + `await` loops run concurrently via `Promise.all`:
     - intake loop: `await runIntakeOnce(...)` back-to-back (the `pollingTimeoutSec` long-poll timeout IS the pacing — no extra sleep needed).
-    - runner loop: pick the oldest task with `state` in `('claimed', 'running')`, or a task with `pendingAmbiguous` set, one at a time (`listTasks()` then sort by `createdAt`); skip if a daily counter (date-stamped file in `HOME`) has reached `cfg.dailyTaskLimit`, instead enqueuing a message saying the daily limit is reached; sleep ~2s between empty scans.
+    - runner loop: pick the oldest task with `state` in `('claimed', 'running')`, or a task with `pendingAmbiguous` set, one at a time (`listTasks()` then sort by `createdAt`); skip if a daily counter (date-stamped file in `HOME`) has reached `cfg.dailyTaskLimit`, instead enqueuing a message saying the daily limit is reached; call `runOneTask(...)` (Task 8) and write its `task` back via `store.writeTask`; when the result's `promoted` is non-null, also call `createTaskFromMessage(promoted.message, promoted.attachment)` (Task 3) and `store.writeTask` the result as a new `claimed` task — this is the only place that happens, so an ambiguous message is never silently dropped nor double-created; sleep ~2s between empty scans.
     - outbox loop: `await flush(botApi)` every ~5s.
     - On startup, spawn `caffeinate -dims` as a detached child process tied to the daemon's own lifetime (killed when the daemon exits) so the laptop does not sleep while the daemon runs.
   - `launchd/com.misha.claude-tg-inbox.plist`: `ProgramArguments` runs `node <repo>/src/daemon.mjs`, `RunAtLoad: true`, `KeepAlive: true`, `StandardOutPath`/`StandardErrorPath` into `LOG_DIR/daemon.log`.

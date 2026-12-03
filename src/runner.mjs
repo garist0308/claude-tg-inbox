@@ -129,7 +129,7 @@ export async function runOneTask({ task, cfg, botApi, spawnImpl = defaultSpawn }
   } catch (err) {
     task.state = 'failed';
     await writeTask(task);
-    await reactAll(botApi, task, '❌');
+    await reactAll(botApi, task, '👎');
     await enqueue({ chatId: cfg.chatId, text: `Задача ${task.id} упала: ${err.message}` });
     return { task, promoted: null };
   }
@@ -158,7 +158,9 @@ export async function runOneTask({ task, cfg, botApi, spawnImpl = defaultSpawn }
   }
 
   await writeTask(task);
-  const emoji = newState === 'done' ? '✅' : newState === 'failed' ? '❌' : '❓';
+  // Bot API ставит реакции только из своего фиксированного списка эмодзи —
+  // ни ✅, ни ❌, ни ❓ в нём нет (REACTION_INVALID), отсюда выбор ниже.
+  const emoji = newState === 'done' ? '👍' : newState === 'failed' ? '👎' : '🤔';
   await reactAll(botApi, task, emoji);
 
   return { task, promoted: null };

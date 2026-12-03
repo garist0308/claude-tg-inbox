@@ -103,7 +103,7 @@ test('an attachment over maxFileMb is rejected with a ❌ reaction and an outbox
   });
   await runIntakeOnce({ botApi: bot, cfg });
   assert.equal(await readTask('1'), null);
-  assert.deepEqual(bot.reactions, [{ chatId: CHAT, messageId: '1', emoji: '❌' }]);
+  assert.deepEqual(bot.reactions, [{ chatId: CHAT, messageId: '1', emoji: '👎' }]);
   assert.equal(readdirSync(OUTBOX_DIR).length, 1);
 });
 

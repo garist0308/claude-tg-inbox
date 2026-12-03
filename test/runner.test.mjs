@@ -60,7 +60,7 @@ test('a successful run with a done marker sets state done and reacts ✅', async
   const { task: t, promoted } = await runOneTask({ task: task(), cfg, botApi: bot, spawnImpl: spawnReturning({ result: 'готово\nTASK_STATE: done', session_id: 's1', is_error: false }) });
   assert.equal(t.state, 'done');
   assert.equal(promoted, null);
-  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '✅' }]);
+  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '👍' }]);
 });
 
 test('an asking marker sets state asking and stores askMessageId', async () => {
@@ -69,7 +69,7 @@ test('an asking marker sets state asking and stores askMessageId', async () => {
   const { task: t } = await runOneTask({ task: task(), cfg, botApi: bot, spawnImpl: spawnReturning({ result: 'вопрос\nTASK_STATE: asking 777', session_id: 's1', is_error: false }) });
   assert.equal(t.state, 'asking');
   assert.equal(t.askMessageId, '777');
-  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '❓' }]);
+  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '🤔' }]);
 });
 
 test('a failed marker sets state failed and reacts ❌', async () => {
@@ -77,7 +77,7 @@ test('a failed marker sets state failed and reacts ❌', async () => {
   const bot = fakeBotApi();
   const { task: t } = await runOneTask({ task: task(), cfg, botApi: bot, spawnImpl: spawnReturning({ result: 'TASK_STATE: failed не нашёл файл', session_id: 's1', is_error: false }) });
   assert.equal(t.state, 'failed');
-  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '❌' }]);
+  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '👎' }]);
 });
 
 test('no marker and is_error:false falls back to done (the safety net)', async () => {
@@ -92,7 +92,7 @@ test('a spawn timeout/error sets state failed with the error message enqueued', 
   const { task: t, promoted } = await runOneTask({ task: task(), cfg, botApi: bot, spawnImpl: spawnThrowing('claude: убит по таймауту') });
   assert.equal(t.state, 'failed');
   assert.equal(promoted, null);
-  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '❌' }]);
+  assert.deepEqual(bot.reactions, [{ chatId: -1, messageId: '1', emoji: '👎' }]);
   assert.equal(readdirSync(OUTBOX_DIR).length, 1);
 });
 

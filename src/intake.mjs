@@ -86,7 +86,9 @@ export async function runIntakeOnce({ botApi, cfg }) {
 
     const { attachment, rejected } = await downloadAttachment(botApi, msg, cfg);
     if (rejected) {
-      await botApi.setMessageReaction(msg.chatId, msg.messageId, '❌');
+      // '❌' не входит в фиксированный список эмодзи, которые Telegram разрешает
+      // боту ставить реакцией (REACTION_INVALID на всём остальном) — отсюда 👎.
+      await botApi.setMessageReaction(msg.chatId, msg.messageId, '👎');
       await enqueue({
         chatId: cfg.chatId,
         text: `Файл в сообщении ${msg.messageId} больше ${cfg.maxFileMb} МБ — пришли его иначе.`,

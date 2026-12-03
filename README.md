@@ -1,0 +1,86 @@
+# claude-tg-inbox
+
+Приватная Telegram-группа становится входом задач для Клода. Пишешь в группу
+(текст, фото, файл, голосовое) — демон на домашнем ноутбуке подхватывает это,
+запускает `claude -p` в репозитории `myagent`, и отвечает в ту же группу.
+
+Полный дизайн и обоснование решений — в
+[`docs/superpowers/specs/2026-12-03-telegram-inbox-design.md`](docs/superpowers/specs/2026-12-03-telegram-inbox-design.md).
+План реализации — в
+[`docs/superpowers/plans/2026-12-03-telegram-inbox-plan.md`](docs/superpowers/plans/2026-12-03-telegram-inbox-plan.md).
+
+## Как это устроено
+
+```
+Telegram-группа ↔ бот (Bot API, long polling)
+                       │
+                  src/daemon.mjs — один процесс, три цикла:
+                    intake  — getUpdates → задачи на диске
+                    runner  — claude -p по одной задаче за раз
+                    outbox  — повтор неотправленного демоном
+```
+
+Задачи и состояние — файлы в `~/.claude-tg/`, не база. Личный аккаунт
+(`telegram-mcp` в `myagent`) используется только для расшифровки голосовых —
+сессия читает его, писать через него запрещено хуком.
+
+## Разовая ручная настройка (уже сделана на этой машине)
+
+1. Бот создан через @BotFather: `@misha_tg_claude_bot`.
+2. Privacy Mode у бота выключен (`Bot Settings → Group Privacy → Turn off`) —
+   иначе бот видит только команды, а не обычные сообщения.
+3. Бот добавлен в группу «Claude Code» как обычный участник.
+4. Токен, `chatId`, `ownerId`, `groupTitle` сохранены в `~/.claude-tg/config.json`
+   (права `0600`, вне репозитория).
+
+## Установка демона
+
+```bash
+npm install   # зависимостей нет, но так принято
+npm test      # должно быть всё зелёным
+```
+
+В `launchd/com.misha.claude-tg-inbox.plist` и `daemon-settings.json` уже
+прописан путь этого чекаута (`/Users/misha/Desktop/Projects/claude-tg-inbox`).
+Если репозиторий переехал — поправь оба файла на новый путь.
+
+```bash
+cp launchd/com.misha.claude-tg-inbox.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
+```
+
+Проверить, что поднялся:
+
+```bash
+launchctl list | grep claude-tg-inbox
+tail -f ~/.claude-tg/logs/daemon.log
+```
+
+Перезапустить после правок в коде:
+
+```bash
+launchctl unload ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
+launchctl load ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
+```
+
+## Отладка без launchd
+
+```bash
+node src/daemon.mjs
+```
+
+Висит в терминале, логи — прямо в stdout/stderr.
+
+## Конфигурация
+
+Все числа — в `~/.claude-tg/config.json`: `pollingTimeoutSec`, `taskTimeoutSec`,
+`maxTurns`, `dailyTaskLimit`, `maxFileMb`, `model`. Поменял — перезапусти демон.
+
+## Безопасность
+
+- `rm`, `git push`, `git reset --hard`, установка пакетов, правка файлов вне
+  `repoPath`, отправка с личного аккаунта — всё это запрещено хуком
+  `hooks/pre-tool-use.mjs`, а не промптом. Сессия, которой это нужно, обязана
+  спросить в группе и дождаться ответа (`--resume`).
+- Отозвать доступ: `claude mcp remove telegram -s user` (личный аккаунт) и
+  удаление бота в @BotFather — у токена бота нет доступа к личным чатам.

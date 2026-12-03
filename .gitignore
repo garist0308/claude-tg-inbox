@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+
+# local state and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS and editor junk
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# logs
+*.log

@@ -108,7 +108,7 @@ test('sendMessage returns the new messageId as a string', async () => {
   assert.equal(typeof sent.messageId, 'string');
 });
 
-test('sendMessage with replyToMessageId replies to that message', async () => {
+test('sendMessage with replyToMessageId replies to that message and never fails over a deleted one', async () => {
   const { calls, fetchImpl } = fakeFetch(okJson({ message_id: 102 }));
   const api = createBotApi({ token: TOKEN, fetchImpl });
 
@@ -117,7 +117,34 @@ test('sendMessage with replyToMessageId replies to that message', async () => {
   assert.deepEqual(calls[0].json, {
     chat_id: -100500,
     text: 'уточни, пожалуйста',
-    reply_parameters: { message_id: 42 },
+    // allow_sending_without_reply обязателен: удалённое сообщение-адресат иначе
+    // даёт постоянный отказ, который заклинивает очередь исходящих.
+    reply_parameters: { message_id: 42, allow_sending_without_reply: true },
+  });
+});
+
+test('a Telegram refusal carries its status code so the outbox can tell permanent from temporary', async () => {
+  const { fetchImpl } = fakeFetch(failJson('Bad Request: message is too long', 400));
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+
+  await assert.rejects(() => api.sendMessage(-100500, 'очень длинный текст'), (err) => {
+    assert.equal(err.statusCode, 400);
+    assert.equal(err.telegramErrorCode, 400);
+    assert.match(err.message, /too long/);
+    return true;
+  });
+});
+
+test('a 429 carries retry_after', async () => {
+  const { fetchImpl } = fakeFetch(
+    () => new Response(JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 7 } }), { status: 429 }),
+  );
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+
+  await assert.rejects(() => api.sendMessage(-100500, 'x'), (err) => {
+    assert.equal(err.statusCode, 429);
+    assert.equal(err.retryAfterSec, 7);
+    return true;
   });
 });
 

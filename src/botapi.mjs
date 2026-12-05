@@ -79,7 +79,14 @@ export function createBotApi({ token, fetchImpl = fetch }) {
     }
 
     if (!data?.ok) {
-      throw new Error(data?.description ?? `${method}: Telegram отказал без описания (HTTP ${response.status})`);
+      // Код ответа важен не меньше описания: по нему очередь исходящих
+      // отличает «повторить потом» (429, 5xx, сеть) от «это сообщение не
+      // примут никогда» (400 MESSAGE_TOO_LONG, 403) — см. outbox.mjs.
+      const err = new Error(data?.description ?? `${method}: Telegram отказал без описания (HTTP ${response.status})`);
+      err.statusCode = response.status;
+      err.telegramErrorCode = data?.error_code ?? null;
+      err.retryAfterSec = data?.parameters?.retry_after ?? null;
+      throw err;
     }
     return data.result;
   }
@@ -132,7 +139,15 @@ export function createBotApi({ token, fetchImpl = fetch }) {
         // reply_parameters — текущее поле Bot API (с 7.0); им заменили
         // reply_to_message_id, который сервер пока принимает, но из документации
         // убрали.
-        payload.reply_parameters = { message_id: Number(opts.replyToMessageId) };
+        //
+        // allow_sending_without_reply всегда: без него удалённое (или просто
+        // недоступное) сообщение-адресат превращает отправку в постоянный
+        // отказ, а это навсегда заклинивало очередь исходящих. Сообщение
+        // важнее, чем ниточка реплая к нему.
+        payload.reply_parameters = {
+          message_id: Number(opts.replyToMessageId),
+          allow_sending_without_reply: true,
+        };
       }
       const result = await call('sendMessage', payload);
       return { messageId: String(result.message_id) };

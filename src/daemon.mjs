@@ -315,11 +315,24 @@ async function outboxLoop(botApi) {
   }
 }
 
-function startCaffeinate() {
+/**
+ * spawnFn инъецируется тестами: настоящий caffeinate в тесте поднимать нельзя
+ * (он останется жить и после прогона — ровно та беда, от которой здесь
+ * страховка).
+ *
+ * @param {(cmd: string, args: string[], opts: object) => import('node:child_process').ChildProcess} [spawnFn]
+ */
+export function startCaffeinate(spawnFn = spawn) {
   // -d не гасить экран, -i не засыпать из-за простоя, -m не засыпать диску,
   // -s держать и от батареи тоже. Процесс живёт, пока жив демон.
-  const child = spawn('caffeinate', ['-dims'], { stdio: 'ignore' });
+  const child = spawnFn('caffeinate', ['-dims'], { stdio: 'ignore' });
   child.on('error', (err) => console.error(`caffeinate: ${err.message}`));
+  // Два убийцы, и оба нужны. installShutdown ловит SIGTERM/SIGINT (launchctl
+  // unload и Ctrl+C приходят именно так, а 'exit' на них не срабатывает), но
+  // необработанное исключение или отвергнутый промис до сигналов не доходят — и
+  // тогда caffeinate -dims остаётся жить и не даёт ноутбуку заснуть уже
+  // навсегда. 'exit' — страховка ровно на этот случай.
+  process.on('exit', () => child.kill());
   return child;
 }
 

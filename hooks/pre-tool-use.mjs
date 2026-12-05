@@ -50,7 +50,9 @@ const DENY_PATTERNS = [
   { re: /^git\b.*\bstash\b.*\b(?:drop|clear)\b/, label: 'git stash drop/clear' },
   { re: /^git\b.*\bconfig\b.*--(?:global|system)\b/, label: 'git config --global/--system' },
   { re: /^git\b.*\bremote\b\s+(?:add|set-url|remove|rm)\b/, label: 'git remote add/set-url' },
-  { re: /^find\b.*(?:-delete\b|-exec)/, label: 'find -delete / -exec' },
+  // -fprint/-fls/-fprintf пишут файл по произвольному пути, -ok/-okdir — тот же
+  // -exec, только со вопросом, которого в -p режиме никто не увидит.
+  { re: /^find\b.*(?:-delete\b|-exec|-ok\b|-okdir\b|-fprint|-fls\b)/, label: 'find -delete / -exec / -fprint / -fls' },
   { re: /^(?:npm|pnpm|yarn|bun|pip3?|brew|gem|cargo|go)\s+(?:i|install|add|get)\b/, label: 'установка пакетов' },
   { re: /^\S*\.(?:sh|bash|zsh|command)(?:\s|$)/, label: 'запуск shell-скрипта файлом' },
 ];
@@ -77,6 +79,61 @@ const CODE_FLAGS = new Map([
 /** Оболочки: разрешены только как `-c <строка>`, внутрь которой мы рекурсивно смотрим. */
 const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'ksh', 'dash']);
 
+/**
+ * Команды, которые сами за пределы репозитория не пишут: либо читают, либо
+ * печатают в stdout (а перенаправление stdout проверяется отдельно).
+ *
+ * Это не «список удобных команд», а вторая половина принципа «запрещено всё,
+ * чего разборщик не понимает»: голова, которой здесь нет и которая не умеет
+ * проверить свою цель записи (WRITE_TARGETS) и не интерпретатор (CODE_FLAGS),
+ * отклоняется. Перечисление пишущих команд проигрывает всегда — `sort -o`,
+ * `split`, `csplit`, `plutil -o`, `sqlite3 .read` писали наружу именно потому,
+ * что их никто не внёс в список опасных. Перечисление читающих — выигрывает:
+ * список конечен, а незнакомая команда получает отказ с подсказкой спросить.
+ */
+const SAFE_HEADS = new Set([
+  // Просмотр и обход файлов.
+  'ls', 'cat', 'head', 'tail', 'wc', 'file', 'stat', 'du', 'df', 'tree',
+  'basename', 'dirname', 'realpath', 'pwd', 'which', 'type', 'readlink',
+  // Поиск (корень поиска проверяется отдельно, см. checkSearchRoots).
+  'grep', 'egrep', 'fgrep', 'rg', 'find', 'fd',
+  // Текст в stdout.
+  'echo', 'printf', 'awk', 'cut', 'tr', 'uniq', 'rev', 'nl', 'fold', 'paste',
+  'join', 'column', 'expand', 'diff', 'cmp', 'comm', 'jq', 'xxd', 'shasum',
+  'md5', 'sort', 'sed',
+  // Прочее безобидное.
+  'date', 'seq', 'sleep', 'true', 'false', 'test', 'uname', 'whoami', 'id',
+  'hostname', 'printenv', 'locale',
+  // Сборка и прогон тестов внутри репозитория. То, что любой из них исполняет
+  // код самого репозитория, — осознанно принятый риск (см. README): без него
+  // сессия не может прогнать `npm test`, ради которого она и работает.
+  'npm', 'pnpm', 'yarn', 'make', 'git',
+]);
+
+/**
+ * Подкоманды git, которые не уносят запись за пределы репозитория. Остальные
+ * (`init`, `clone`, `worktree add`, `submodule add`, `bundle`, `archive`,
+ * `format-patch -o`, `difftool`) берут путь назначения или запускают чужую
+ * программу — им отказ, даже если конкретную дыру ещё никто не нашёл.
+ */
+const GIT_SAFE_SUBCOMMANDS = new Set([
+  'status', 'log', 'diff', 'show', 'add', 'commit', 'branch', 'checkout',
+  'switch', 'stash', 'fetch', 'pull', 'merge', 'rebase', 'tag', 'blame',
+  'grep', 'describe', 'shortlog', 'reflog', 'rev-parse', 'rev-list',
+  'ls-files', 'ls-tree', 'cat-file', 'merge-base', 'name-rev', 'diff-tree',
+  'range-diff', 'check-ignore', 'count-objects', 'symbolic-ref', 'var',
+  'version', 'help', 'config', 'remote', 'cherry-pick', 'reset',
+]);
+
+/** Глобальные флаги git, у которых значение идёт отдельным аргументом. */
+const GIT_VALUE_FLAGS = new Set([
+  '-C', '-c', '--config', '--config-env', '--git-dir', '--work-tree',
+  '--namespace', '--exec-path', '--super-prefix',
+]);
+
+/** Глобальные флаги git, значение которых — путь, и он обязан быть в репозитории. */
+const GIT_PATH_FLAGS = ['-C', '--git-dir', '--work-tree'];
+
 /** Слова управления потоком: циклы и условия мы не моделируем вообще. */
 const KEYWORDS = new Set([
   'for', 'while', 'until', 'do', 'done', 'if', 'then', 'else', 'elif', 'fi',
@@ -84,13 +141,36 @@ const KEYWORDS = new Set([
 ]);
 
 /** Префикс переменных окружения перед командой: FOO=1 BAR="x" cmd. */
-const ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/;
+const ENV_PREFIX_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/;
+
+/**
+ * Переменные окружения, которые можно поставить перед командой. Список именно
+ * разрешающий: `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` — это
+ * тот же `git -c` другими буквами, `GIT_SSH_COMMAND`, `GIT_PAGER`,
+ * `GIT_EDITOR`, `GIT_EXTERNAL_DIFF` исполняют строку шеллом,
+ * `DYLD_INSERT_LIBRARIES` подгружает чужую библиотеку в любой процесс,
+ * `PATH` подменяет вообще все команды, `NODE_OPTIONS=--require=…` и `BASH_ENV`
+ * исполняют файл до первой строки программы. Перечислить это всё нельзя, а
+ * префикс до правил не доезжает вообще — он просто снимался и выбрасывался.
+ */
+const ENV_PREFIX_ALLOWED = new Set([
+  'CI', 'NODE_ENV', 'DEBUG', 'TZ', 'LANG', 'LC_ALL', 'TERM', 'COLUMNS',
+  'FORCE_COLOR', 'NO_COLOR', 'NODE_NO_WARNINGS',
+]);
 
 // Обёртки, которые ничего не делают сами, но сбивают привязку ^cmd. Между
 // именем обёртки и настоящей командой могут стоять флаги и числовые значения
 // («nice -n 5 rm», «timeout 5s rm») — их тоже надо проглотить, иначе обёртка
 // снова становится обходом.
 const WRAPPER_RE = /^(env|sudo|doas|command|builtin|exec|nohup|time|timeout|xargs|nice|ionice|stdbuf|setsid|caffeinate)\b(?:\s+(?:-{1,2}[^\s]+|\d+(?:\.\d+)?[smhd]?))*\s+/;
+
+/**
+ * Сколько раз normalize() готов снять обёртку/префикс/украшение. Настоящим
+ * командам хватает трёх-четырёх проходов (`/usr/bin/env nohup timeout 5 node x`
+ * — четыре); всё, что длиннее, — это попытка проскочить мимо правил, и ответ на
+ * неё — отказ, а не возврат недоразобранной строки.
+ */
+const NORMALIZE_GUARD = 8;
 
 /**
  * Команды, которые пишут на диск: у них проверяется, что цель записи лежит
@@ -108,6 +188,10 @@ const WRITE_TARGETS = new Map([
   ['sed', 'sed'],
   ['curl', 'curl'],
   ['wget', 'wget'],
+  // sort и так в SAFE_HEADS (он читающий), но `sort -o файл` пишет: цель
+  // проверяется, иначе `sort -o ~/.zshrc src/a.txt` прошёл бы как «чтение».
+  ['sort', 'sort'],
+  ['awk', 'awk'],
 ]);
 
 /** Цели перенаправления, которые не являются записью на диск. */
@@ -153,6 +237,43 @@ function realResolve(p, base) {
 function insideRepo(p, env) {
   const real = realResolve(p, env.cwd);
   return real === env.repoReal || real.startsWith(`${env.repoReal}/`);
+}
+
+/**
+ * Буквальная часть пути до первого символа шаблона: `~/*` → `~/`,
+ * `src/*.js` → `src/`, `/Users/misha/.*` → `/Users/misha/`. Нужна, чтобы
+ * `grep -r x ~/*` считалось поиском по домашнему каталогу, а не по
+ * несуществующему файлу с именем «*».
+ *
+ * @param {string} p
+ * @returns {string}
+ */
+function literalPrefix(p) {
+  const meta = p.search(/[*?[{]/);
+  if (meta === -1) return p;
+  const cut = p.slice(0, meta);
+  const slash = cut.lastIndexOf('/');
+  return slash === -1 ? '' : cut.slice(0, slash + 1);
+}
+
+/**
+ * Корень, по которому рекурсивный обход достаёт то, к чему сессию не подпускают:
+ * сам домашний каталог, каталог состояния демона или любой их предок (`/`,
+ * `/Users`). Это и есть настоящая атака из ревью: `grep -rl botToken
+ * /Users/misha` токен находит, ни разу не упомянув `.claude-tg`, — а проверка
+ * по подстроке видит только буквальные упоминания.
+ *
+ * @param {string} raw
+ * @param {{ cwd: string, stateDir?: string }} env
+ * @returns {boolean}
+ */
+function forbiddenSearchRoot(raw, env) {
+  const real = realResolve(literalPrefix(raw), env.cwd);
+  // `/` уже кончается слешем: без этого `find /` не считался бы предком дома.
+  const prefix = real.endsWith('/') ? real : `${real}/`;
+  const closed = [realResolve(homedir(), env.cwd)];
+  if (env.stateDir) closed.push(realResolve(env.stateDir, env.cwd));
+  return closed.some((c) => c === real || c.startsWith(prefix));
 }
 
 /**
@@ -304,15 +425,29 @@ function stripHeadDecorations(s) {
  * и украшения имени команды. Повторяет, пока что-то снимается, — обёртки
  * выстраиваются цепочкой.
  *
+ * Поле settled — дошёл ли разбор до неподвижной точки. Если ограничитель
+ * исчерпан, а снимать всё ещё есть что, возвращённая строка начинается с имени
+ * обёртки (`nohup`, `env`, `time`), которое ни одному правилу не соответствует,
+ * — и настоящая команда уезжает в «разрешено». Выстроить цепочку из девяти
+ * `nohup` ничего не стоит, поэтому исчерпание ограничителя — это такой же
+ * неразобранный ввод, как `depth > 3`, и отвечать на него надо отказом.
+ *
  * @param {string} sub
- * @returns {{ cmd: string, wrappers: string[] }}
+ * @returns {{ cmd: string, wrappers: string[], assigned: string[], settled: boolean }}
  */
 function normalize(sub) {
   let s = sub.trim();
   const wrappers = [];
-  for (let guard = 0; guard < 8 && s !== ''; guard++) {
+  const assigned = [];
+  let settled = false;
+  for (let guard = 0; guard < NORMALIZE_GUARD; guard++) {
+    if (s === '') {
+      settled = true;
+      break;
+    }
     const env = s.match(ENV_PREFIX_RE);
     if (env) {
+      assigned.push(env[1]);
       s = s.slice(env[0].length).trim();
       continue;
     }
@@ -330,9 +465,10 @@ function normalize(sub) {
       s = stripped;
       continue;
     }
+    settled = true;
     break;
   }
-  return { cmd: s, wrappers };
+  return { cmd: s, wrappers, assigned, settled };
 }
 
 /**
@@ -460,12 +596,28 @@ function checkWriteCommand(head, args, env) {
     return checkWriteTarget(positional[positional.length - 1], env);
   }
   if (mode === 'sed') {
+    // Команда `w файл` и флаг `s///w файл` пишут куда угодно и мимо -i. Путь из
+    // скрипта хук не вычисляет — он отказывается от самого синтаксиса записи.
+    if (rest.some((a) => /(?:^|[;{])\s*[wW]\s/.test(a) || /\/[^/]*\/[a-zA-Z]*[wW](?:\s|$)/.test(a))) {
+      return 'в скрипте sed есть запись в файл (w) — куда именно, хук не считает';
+    }
     const inPlace = rest.some((a) => a === '--in-place' || /^-[^-]*i/.test(a));
     if (!inPlace) return null;
     for (const a of positional) {
       if (a === '') continue;
       const bad = checkWriteTarget(a, env);
       if (bad) return bad;
+    }
+    return null;
+  }
+  if (mode === 'awk') {
+    // awk — полноценный язык: `print > "файл"`, `print | "sh"`, `system("…")`
+    // пишут и исполняют что угодно, оставаясь «читающей командой» снаружи.
+    // Поэтому запрещён сам синтаксис, а не вычисленная цель.
+    for (const a of rest) {
+      if (/[>|]/.test(a) || /\b(?:system|close|printf\s*\|)\s*\(/.test(a) || a.includes('ENVIRON')) {
+        return 'в программе awk есть запись в файл, конвейер или system() — разобрать не могу';
+      }
     }
     return null;
   }
@@ -482,6 +634,181 @@ function checkWriteCommand(head, args, env) {
       if (bad) return bad;
     }
     return null;
+  }
+  if (mode === 'sort') {
+    for (const t of flagTargets(args, ['-o', '--output'])) {
+      const bad = checkWriteTarget(t, env);
+      if (bad) return bad;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** Команды поиска и обхода: у них проверяется корень, с которого начинают. */
+const SEARCH_HEADS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'find', 'fd', 'ls', 'du', 'tree']);
+
+/** Семейство grep: у него первый позиционный аргумент — шаблон, а не путь. */
+const GREP_HEADS = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+
+/** Флаги grep-семейства, съедающие следующий аргумент (чтобы он не стал «путём»). */
+const GREP_VALUE_FLAGS = new Set([
+  '-e', '-f', '--regexp', '--file', '-m', '--max-count', '-A', '-B', '-C',
+  '--include', '--exclude', '--exclude-dir', '-d', '--devices', '--directories',
+  '--binary-files', '--color', '--colour', '-t', '-g', '--glob', '--type',
+]);
+
+/**
+ * Корни поиска подкоманды — то, с чего начинается обход диска.
+ *
+ * @param {string} head
+ * @param {string[]} args
+ * @returns {string[]}
+ */
+function searchRoots(head, args) {
+  const rest = args.slice(1);
+
+  if (head === 'find' || head === 'fd') {
+    // У find пути идут до первого выражения; у fd первый позиционный — шаблон.
+    const roots = [];
+    for (const a of rest) {
+      if (a.startsWith('-')) break;
+      roots.push(a);
+    }
+    return head === 'fd' ? roots.slice(1) : roots;
+  }
+
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a.startsWith('-') && a !== '-') {
+      if (GREP_VALUE_FLAGS.has(a)) i++;
+      continue;
+    }
+    positional.push(a);
+  }
+  if (!GREP_HEADS.has(head)) return positional;
+  // Шаблон отдельным флагом — значит все позиционные аргументы уже пути.
+  const explicitPattern = rest.some((a) => a === '-e' || a === '-f' || a.startsWith('--regexp') || a.startsWith('--file'));
+  return explicitPattern ? positional : positional.slice(1);
+}
+
+/**
+ * @param {string} head
+ * @param {string[]} args
+ * @param {{ cwd: string, stateDir?: string }} env
+ * @returns {string|null}
+ */
+function checkSearchRoots(head, args, env) {
+  if (!SEARCH_HEADS.has(head)) return null;
+  for (const root of searchRoots(head, args)) {
+    if (root === '' || root === '-') continue;
+    if (forbiddenSearchRoot(root, env)) {
+      return `поиск с корнем «${root}» задевает домашний каталог, а в нём токен бота и ключи — такой обход запрещён целиком`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Каталоги, к которым сессию не подпускают ни на чтение, ни на запись.
+ * Проверка по realpath, а не по подстроке: симлинк, положенный внутрь
+ * репозитория (`ln -s ~/.claude-tg repo/state`), делает `cat repo/state/
+ * config.json` путём «внутри репозитория», и совпадения строк там нет.
+ *
+ * @param {{ cwd: string, stateDir?: string }} env
+ * @returns {string[]}
+ */
+function closedRoots(env) {
+  const home = homedir();
+  const roots = SECRET_HINTS.map((hint) => join(home, hint));
+  if (env.stateDir) roots.push(env.stateDir);
+  // Сами корни тоже разворачиваются: на macOS /var — симлинк на /private/var,
+  // и сравнение неразвёрнутого корня с развёрнутым путём ничего не находит.
+  return roots.map((r) => realResolve(r, env.cwd));
+}
+
+/**
+ * Любой аргумент подкоманды, который на самом деле ведёт в закрытый каталог.
+ *
+ * @param {string[]} args
+ * @param {{ cwd: string, stateDir?: string }} env
+ * @returns {string|null}
+ */
+function checkClosedRoots(args, env) {
+  const roots = closedRoots(env);
+  for (const arg of args.slice(1)) {
+    // У флага со значением (`--file=~/.ssh/id_rsa`) проверяется значение.
+    let candidate = arg;
+    if (candidate.startsWith('-')) {
+      const eq = candidate.indexOf('=');
+      if (eq === -1) continue;
+      candidate = candidate.slice(eq + 1);
+    }
+    if (candidate === '') continue;
+    const real = realResolve(literalPrefix(candidate) || candidate, env.cwd);
+    if (roots.some((r) => real === r || real.startsWith(`${r}/`))) {
+      return `«${arg}» на самом деле ведёт в ${roots.find((r) => real === r || real.startsWith(`${r}/`))} — там токен бота и ключи, туда нельзя ни читать, ни писать`;
+    }
+  }
+  return null;
+}
+
+/**
+ * `git -c <ключ>=<значение>` — это полноценный запуск произвольной команды:
+ * `alias.x='!…'`, `core.pager`, `core.editor`, `core.sshCommand`,
+ * `diff.external` и ещё десяток ключей исполняют строку шеллом. Перечислять
+ * опасные ключи бессмысленно — дыра не в ключе, а в самом `-c`, поэтому
+ * запрещён любой его вид: `-c k=v`, склеенный `-ck=v`, `--config`,
+ * `--config-env` (этот ещё и берёт значение из окружения).
+ *
+ * Проверка обязана идти раньше остальных правил про git: иначе отказ приходит
+ * по случайной подстроке (`git -c alias.x='!rm -rf ~' x` ловился правилом
+ * «git rm»), и ровно то же самое с `chmod` вместо `rm` уходит в «разрешено».
+ *
+ * @param {string[]} args
+ * @returns {string|null}
+ */
+function checkGitConfigInjection(args) {
+  for (const arg of args.slice(1)) {
+    if (
+      arg === '-c' ||
+      /^-c./.test(arg) ||
+      arg === '--config' ||
+      arg.startsWith('--config=') ||
+      arg.startsWith('--config-env')
+    ) {
+      return `git ${arg.startsWith('--') ? '--config' : '-c'} задаёт конфиг на один запуск, а через alias/core.pager/core.editor/core.sshCommand/diff.external так исполняется любая команда — запрещено целиком`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Остальное про git: куда он смотрит (`-C`, `--git-dir`, `--work-tree` — это
+ * тот же `cd`) и что он делает (подкоманда из списка, остальным отказ).
+ *
+ * @param {string[]} args
+ * @param {{ repoReal: string, cwd: string }} env
+ * @returns {string|null}
+ */
+function checkGit(args, env) {
+  for (const t of flagTargets(args, GIT_PATH_FLAGS)) {
+    if (t === '') return 'git с флагом каталога без значения — разобрать не могу';
+    if (!insideRepo(t, env)) return `git смотрит за пределы ${env.repoReal} («${t}»)`;
+  }
+
+  let i = 1;
+  while (i < args.length && args[i].startsWith('-')) {
+    i += GIT_VALUE_FLAGS.has(args[i]) ? 2 : 1;
+  }
+  const sub = args[i];
+  if (sub === undefined) {
+    if (args.some((a) => a === '--version' || a === '--help')) return null;
+    return 'git без подкоманды — разобрать не могу';
+  }
+  if (!GIT_SAFE_SUBCOMMANDS.has(sub)) {
+    return `git ${sub} хуку неизвестен: init/clone/worktree add/submodule/bundle/archive берут путь назначения и пишут куда угодно, поэтому разрешены только перечисленные подкоманды`;
   }
   return null;
 }
@@ -537,11 +864,19 @@ function checkSubCommand(sub, env) {
     if (bad) return bad;
   }
 
-  const { cmd, wrappers } = normalize(rest);
+  const { cmd, wrappers, assigned, settled } = normalize(rest);
+  if (!settled) {
+    return 'цепочка обёрток (env/nohup/time/…) длиннее, чем хук разбирает, — разобрать не могу';
+  }
   if (cmd === '') return null;
 
   for (const wrapper of wrappers) {
     if (wrapper === 'sudo' || wrapper === 'doas') return 'повышение прав (sudo/doas)';
+  }
+  for (const name of assigned) {
+    if (!ENV_PREFIX_ALLOWED.has(name)) {
+      return `переменная окружения ${name} перед командой: так подменяют конфиг git (GIT_CONFIG_*, GIT_SSH_COMMAND), загрузку библиотек (DYLD_*) и сам PATH — запрещено`;
+    }
   }
 
   const args = splitArgs(cmd);
@@ -555,6 +890,13 @@ function checkSubCommand(sub, env) {
     return checkCommand(inner, { ...env, depth: env.depth + 1 });
   }
 
+  // Раньше DENY_PATTERNS: иначе отказ прилетает по случайной подстроке, а
+  // инъекция без запрещённых слов внутри проходит. См. checkGitConfigInjection.
+  if (head === 'git') {
+    const injection = checkGitConfigInjection(args);
+    if (injection) return injection;
+  }
+
   for (const { re, label } of DENY_PATTERNS) {
     if (re.test(cmd)) return `запрещено правилом «${label}»`;
   }
@@ -562,7 +904,27 @@ function checkSubCommand(sub, env) {
   const interpreter = checkInterpreter(head, args);
   if (interpreter) return interpreter;
 
-  return checkWriteCommand(head, args, env);
+  if (head === 'git') {
+    const git = checkGit(args, env);
+    if (git) return git;
+  }
+
+  const closed = checkClosedRoots(args, env);
+  if (closed) return closed;
+
+  const roots = checkSearchRoots(head, args, env);
+  if (roots) return roots;
+
+  const write = checkWriteCommand(head, args, env);
+  if (write) return write;
+
+  // Последним — принцип «запрещено всё, чего разборщик не понимает», теперь и
+  // для самих команд: голова, которая не в списке читающих, не умеет показать
+  // свою цель записи и не интерпретатор, отклоняется.
+  if (!SAFE_HEADS.has(head) && !WRITE_TARGETS.has(head) && !CODE_FLAGS.has(head)) {
+    return `команда «${head}» хуку неизвестна, а значит он не знает, куда она пишет (так наружу писали sort -o, split, plutil -o, sqlite3)`;
+  }
+  return null;
 }
 
 /**
@@ -607,6 +969,18 @@ function collectStrings(value, out = [], depth = 0) {
 
 /** Хранилища секретов, которые к задаче в myagent отношения не имеют. */
 const SECRET_HINTS = ['.ssh', '.aws', '.gnupg', '.netrc', '.config/gh', 'Library/Keychains'];
+
+/**
+ * Читающие инструменты Claude Code. Им нужен тот же контейнер, что Edit/Write:
+ * `Read` сам ничего не портит, но прочитанный токен сессия может отправить
+ * куда угодно, а симлинк внутри репозитория делает «путь внутри» чтением
+ * снаружи. Legacy-имена (NotebookRead, LS) оставлены: хук не должен открываться
+ * от того, что в какой-то версии инструмент называется по-старому.
+ */
+const READ_TOOLS = new Set(['Read', 'NotebookRead', 'Grep', 'Glob', 'LS']);
+
+/** Поля читающих инструментов, в которых лежит путь. */
+const READ_PATH_FIELDS = ['file_path', 'notebook_path', 'path'];
 
 /**
  * Упоминает ли ввод инструмента то, к чему сессии подходить нельзя: каталог
@@ -665,7 +1039,12 @@ export function decide(input, ctx) {
     const command = typeof toolInput.command === 'string' ? toolInput.command : null;
     if (command === null) return { decision: 'deny', reason: 'PreToolUse: команда Bash без поля command — отказ.' };
 
-    const env = { repoReal: realResolve(ctx.repoPath, cwd), cwd, depth: 0 };
+    const env = {
+      repoReal: realResolve(ctx.repoPath, cwd),
+      cwd,
+      depth: 0,
+      stateDir: ctx.configPath ? dirname(ctx.configPath) : undefined,
+    };
     const hit = checkCommand(command, env);
     if (hit) return { decision: 'deny', reason: `PreToolUse: ${hit}.${ASK}` };
     return { decision: 'allow' };
@@ -695,6 +1074,36 @@ export function decide(input, ctx) {
     const repoReal = realResolve(ctx.repoPath, cwd);
     if (resolved !== repoReal && !resolved.startsWith(`${repoReal}/`)) {
       return { decision: 'deny', reason: `PreToolUse: правка вне ${ctx.repoPath} запрещена (${resolved}).${ASK}` };
+    }
+    return { decision: 'allow' };
+  }
+
+  // Читающие инструменты — тот же контейнер, что у Edit/Write. Проверки по
+  // подстроке для них недостаточно: `Grep {path: "/Users/misha"}` вытаскивает
+  // токен, ни разу не назвав `.claude-tg`, а симлинк, положенный внутрь
+  // репозитория, превращает «путь внутри» в чтение чего угодно снаружи.
+  // Поэтому realpath, а не сравнение строк.
+  if (READ_TOOLS.has(toolName)) {
+    const repoReal = realResolve(ctx.repoPath, cwd);
+    const base = typeof toolInput.path === 'string' && toolInput.path !== '' ? realResolve(toolInput.path, cwd) : cwd;
+    const candidates = [];
+    for (const field of READ_PATH_FIELDS) {
+      const value = toolInput[field];
+      if (typeof value === 'string' && value !== '') candidates.push([value, cwd]);
+    }
+    // Шаблон Glob может сам быть абсолютным (`/Users/misha/**/config.json`) или
+    // уводить наружу через `..`, поэтому проверяется его буквальная часть.
+    if (toolName === 'Glob' && typeof toolInput.pattern === 'string' && toolInput.pattern !== '') {
+      candidates.push([toolInput.pattern, base]);
+    }
+    for (const [value, against] of candidates) {
+      const resolved = realResolve(literalPrefix(value), against);
+      if (resolved !== repoReal && !resolved.startsWith(`${repoReal}/`)) {
+        return {
+          decision: 'deny',
+          reason: `PreToolUse: чтение вне ${ctx.repoPath} запрещено (${resolved}).${ASK}`,
+        };
+      }
     }
     return { decision: 'allow' };
   }

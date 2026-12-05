@@ -21,6 +21,7 @@ const {
   installShutdown,
   pickNext,
   reconcileRunningTasks,
+  startCaffeinate,
   DEFAULT_ASK_TIMEOUT_SEC,
   DEFAULT_MAX_ATTEMPTS,
 } = await import('../src/daemon.mjs');
@@ -213,6 +214,26 @@ test('SIGTERM kills caffeinate, marks the in-flight task failed and exits', asyn
     assert.equal(outboxCount(), 1);
   } finally {
     dispose();
+  }
+});
+
+test('caffeinate is also killed on a plain exit, not only on a signal', () => {
+  // Регрессия: обработчик сигналов снял с процесса хук 'exit', и необработанное
+  // исключение (до сигналов оно не доходит) оставляло caffeinate -dims жить
+  // вечно — ноутбук больше не засыпал.
+  let killed = 0;
+  const fake = { on: () => {}, kill: () => { killed++; } };
+  const before = process.listeners('exit').length;
+
+  startCaffeinate(() => fake);
+  const added = process.listeners('exit').slice(before);
+  assert.equal(added.length, 1, 'startCaffeinate обязан поставить хук на exit');
+
+  try {
+    added[0]();
+    assert.equal(killed, 1);
+  } finally {
+    process.off('exit', added[0]);
   }
 });
 

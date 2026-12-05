@@ -125,6 +125,8 @@ test('createTaskFromMessage sets state claimed, pendingAmbiguous null, and wraps
   assert.deepEqual(t.attachments, [{ path: '/tmp/x.jpg', kind: 'photo' }]);
   assert.equal(t.id, '10');
   assert.deepEqual(t.messageIds, ['10']);
+  // Ответы владельца живут отдельно от постановки задачи — см. store.mjs.
+  assert.deepEqual(t.replies, []);
 });
 
 test('createTaskFromMessage with no attachment produces an empty attachments array and null voiceDate', () => {

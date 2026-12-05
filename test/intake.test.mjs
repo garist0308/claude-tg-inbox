@@ -140,6 +140,91 @@ test('an unrelated message while one task is asking sets pendingAmbiguous on tha
   assert.equal(task.pendingAmbiguous.attachment, null);
 });
 
+// --- I4: ответ не затирает постановку задачи -------------------------------
+
+const askingTask = (over = {}) => ({
+  id: '1', state: 'asking', chatId: CHAT, messageIds: ['1'], mediaGroupId: null, text: 'почини кнопку',
+  replies: [], attachments: [], voiceDate: null, sessionId: 's1', askMessageId: '99', ambiguousResolutions: 0,
+  attempts: 1, createdAt: 'x', updatedAt: 'x', pendingAmbiguous: null, ...over,
+});
+
+test('a reply keeps the original task text and is recorded separately', async () => {
+  const { writeTask } = await import('../src/store.mjs');
+  await writeTask(askingTask());
+  const bot = fakeBotApi({ updates: [rawMessage(2, { text: 'да', reply_to_message: { message_id: 99 } })] });
+
+  await runIntakeOnce({ botApi: bot, cfg });
+
+  const task = await readTask('1');
+  assert.equal(task.text, 'почини кнопку');
+  assert.deepEqual(task.replies, ['да']);
+  assert.equal(task.state, 'running');
+  assert.deepEqual(task.messageIds, ['1', '2']);
+});
+
+test('two replies stack up in order', async () => {
+  const { writeTask } = await import('../src/store.mjs');
+  await writeTask(askingTask({ replies: ['первый'] }));
+  const bot = fakeBotApi({ updates: [rawMessage(2, { text: 'второй', reply_to_message: { message_id: 99 } })] });
+
+  await runIntakeOnce({ botApi: bot, cfg });
+
+  assert.deepEqual((await readTask('1')).replies, ['первый', 'второй']);
+});
+
+// --- I2: голосовое в ответе и в альбоме тоже нуждается в дате ---------------
+
+test('a voice reply sets voiceDate, so the prompt does not send the session to 1970', async () => {
+  const { writeTask } = await import('../src/store.mjs');
+  await writeTask(askingTask());
+  const bot = fakeBotApi({
+    updates: [{
+      update_id: 2,
+      message: {
+        message_id: 2, chat: { id: CHAT }, from: { id: OWNER }, date: 1700000123,
+        reply_to_message: { message_id: 99 }, voice: { file_id: 'v1', file_size: 1000 },
+      },
+    }],
+  });
+
+  await runIntakeOnce({ botApi: bot, cfg });
+
+  const task = await readTask('1');
+  assert.equal(task.voiceDate, 1700000123);
+  assert.equal(task.attachments[0].kind, 'voice');
+});
+
+test('a voice album part sets voiceDate too', async () => {
+  const bot1 = fakeBotApi({
+    updates: [{ update_id: 1, message: { message_id: 1, chat: { id: CHAT }, from: { id: OWNER }, date: 1, caption: 'вот', media_group_id: 'g1', photo: [{ file_id: 'p1', file_size: 10 }] } }],
+  });
+  await runIntakeOnce({ botApi: bot1, cfg });
+
+  const bot2 = fakeBotApi({
+    updates: [{ update_id: 2, message: { message_id: 2, chat: { id: CHAT }, from: { id: OWNER }, date: 1700000456, media_group_id: 'g1', voice: { file_id: 'v1', file_size: 10 } } }],
+  });
+  await runIntakeOnce({ botApi: bot2, cfg });
+
+  const task = await readTask('1');
+  assert.equal(task.voiceDate, 1700000456);
+  assert.equal(task.text, 'вот');
+  assert.equal(task.attachments.length, 2);
+});
+
+test('an album part without voice leaves an existing voiceDate alone', async () => {
+  const bot1 = fakeBotApi({
+    updates: [{ update_id: 1, message: { message_id: 1, chat: { id: CHAT }, from: { id: OWNER }, date: 1700000111, media_group_id: 'g1', voice: { file_id: 'v1', file_size: 10 } } }],
+  });
+  await runIntakeOnce({ botApi: bot1, cfg });
+
+  const bot2 = fakeBotApi({
+    updates: [{ update_id: 2, message: { message_id: 2, chat: { id: CHAT }, from: { id: OWNER }, date: 1700000999, media_group_id: 'g1', photo: [{ file_id: 'p1', file_size: 10 }] } }],
+  });
+  await runIntakeOnce({ botApi: bot2, cfg });
+
+  assert.equal((await readTask('1')).voiceDate, 1700000111);
+});
+
 test('a reminder is enqueued when classify returns remindTaskId', async () => {
   const { writeTask } = await import('../src/store.mjs');
   await writeTask({

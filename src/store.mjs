@@ -41,9 +41,16 @@ import { OFFSET_PATH, TASKS_DIR } from './paths.mjs';
  * @property {number} chatId
  * @property {string[]} messageIds Все message_id, слитые в эту задачу (части альбома).
  * @property {string|null} mediaGroupId
- * @property {string} text
+ * @property {string} text Текст сообщения-триггера. Ответы владельца сюда не
+ *   дописываются и его не затирают: иначе «почини кнопку» превращалось бы в
+ *   «да», и возобновлённая сессия получала бы постановку задачи вокруг слова
+ *   «да». Ответы лежат отдельно, в replies.
+ * @property {string[]} replies Ответы владельца на вопросы по этой задаче, по
+ *   порядку. Последний — тот, с которым сессия поднимается через --resume.
  * @property {Attachment[]} attachments
- * @property {number|null} voiceDate Unix-секунды голосового — для поиска через MTProto.
+ * @property {number|null} voiceDate Unix-секунды последнего голосового в этой
+ *   задаче — для поиска расшифровки через MTProto. Голосовым может быть и
+ *   ответ на вопрос, поэтому дата переставляется на него.
  * @property {string|null} sessionId
  * @property {string|null} askMessageId Message_id вопроса бота, который ждёт ответа.
  * @property {number} ambiguousResolutions

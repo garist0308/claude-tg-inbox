@@ -70,6 +70,7 @@ export function createTaskFromMessage(message, attachment) {
     messageIds: [message.messageId],
     mediaGroupId: message.mediaGroupId,
     text: message.text,
+    replies: [],
     attachments: attachment ? [attachment] : [],
     voiceDate: attachment?.kind === 'voice' ? message.date : null,
     sessionId: null,

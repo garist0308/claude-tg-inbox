@@ -6,7 +6,7 @@ import { stat, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { INBOX_DIR } from './paths.mjs';
-import { readOffset, readTask, writeOffset, writeTask, listTasks } from './store.mjs';
+import { readOffset, readTask, updateTask, writeOffset, writeTask, listTasks } from './store.mjs';
 import { normalizeUpdate, classify, createTaskFromMessage } from './taskmachine.mjs';
 import { enqueue } from './outbox.mjs';
 
@@ -51,6 +51,31 @@ async function downloadAttachment(botApi, msg, cfg) {
 }
 
 /**
+ * @param {import('./store.mjs').Task} task
+ * @param {import('./store.mjs').Attachment|null} attachment
+ * @returns {import('./store.mjs').Attachment[]}
+ */
+function appendAttachment(task, attachment) {
+  const current = task.attachments ?? [];
+  return attachment ? [...current, attachment] : current;
+}
+
+/**
+ * Дата голосового для поиска расшифровки. Голосовым бывает и ответ на вопрос, и
+ * часть альбома — а voiceDate до этого выставлялся только при создании задачи,
+ * и промпт в таких случаях отправлял сессию искать расшифровку около
+ * 1970-01-01.
+ *
+ * @param {import('./store.mjs').Task} task
+ * @param {import('./store.mjs').NormalizedMessage} msg
+ * @param {import('./store.mjs').Attachment|null} attachment
+ * @returns {number|null}
+ */
+function voiceDateAfter(task, msg, attachment) {
+  return attachment?.kind === 'voice' ? msg.date : (task.voiceDate ?? null);
+}
+
+/**
  * Один проход: getUpdates + обработка всего, что вернулось. Отдельная от
  * бесконечного цикла функция — чтобы приём проверялся тестами без реального
  * long polling'а.
@@ -79,7 +104,9 @@ export async function runIntakeOnce({ botApi, cfg }) {
     });
 
     if (decision.action === 'ignore') {
-      // Чужой отправитель/чат: не качаем его файлы и не создаём задачу.
+      // Чужой отправитель/чат: не качаем его файлы и не создаём задачу. В лог
+      // пишем причину — иначе непонятно, кого и почему демон не слушает.
+      console.log(`intake: игнорирую сообщение ${msg.messageId} от ${msg.fromId} в ${msg.chatId} — ${decision.reason}`);
       await writeOffset(raw.update_id + 1);
       continue;
     }
@@ -88,6 +115,7 @@ export async function runIntakeOnce({ botApi, cfg }) {
     if (rejected) {
       // '❌' не входит в фиксированный список эмодзи, которые Telegram разрешает
       // боту ставить реакцией (REACTION_INVALID на всём остальном) — отсюда 👎.
+      console.log(`intake: вложение сообщения ${msg.messageId} больше ${cfg.maxFileMb} МБ — не беру`);
       await botApi.setMessageReaction(msg.chatId, msg.messageId, '👎');
       await enqueue({
         chatId: cfg.chatId,
@@ -100,25 +128,35 @@ export async function runIntakeOnce({ botApi, cfg }) {
 
     if (decision.action === 'reply') {
       const task = await readTask(decision.taskId);
-      task.text = msg.text || task.text;
-      if (attachment) task.attachments.push(attachment);
-      task.messageIds.push(msg.messageId);
-      task.state = 'running';
-      await writeTask(task);
+      // task.text не трогаем: это постановка задачи, а не последнее сказанное
+      // слово. Ответ уезжает в replies, иначе «почини кнопку» превратилось бы
+      // в «да» и сессия получила бы задачу «да».
+      await updateTask(task, {
+        replies: [...(task.replies ?? []), msg.text],
+        attachments: appendAttachment(task, attachment),
+        messageIds: [...task.messageIds, msg.messageId],
+        voiceDate: voiceDateAfter(task, msg, attachment),
+        state: 'running',
+      });
+      console.log(`intake: сообщение ${msg.messageId} — ответ на вопрос по задаче ${task.id}`);
     } else if (decision.action === 'album') {
       const task = await readTask(decision.taskId);
-      if (msg.text && !task.text) task.text = msg.text;
-      if (attachment) task.attachments.push(attachment);
-      task.messageIds.push(msg.messageId);
-      await writeTask(task);
+      await updateTask(task, {
+        text: msg.text && !task.text ? msg.text : task.text,
+        attachments: appendAttachment(task, attachment),
+        messageIds: [...task.messageIds, msg.messageId],
+        voiceDate: voiceDateAfter(task, msg, attachment),
+      });
+      console.log(`intake: сообщение ${msg.messageId} — часть альбома задачи ${task.id}`);
     } else if (decision.action === 'ambiguous') {
       const task = await readTask(decision.taskId);
-      task.pendingAmbiguous = { message: msg, attachment };
-      await writeTask(task);
+      await updateTask(task, { pendingAmbiguous: { message: msg, attachment } });
+      console.log(`intake: сообщение ${msg.messageId} — непонятно, ответ или новая задача; решит сессия задачи ${task.id}`);
     } else {
       // 'new'
       const task = createTaskFromMessage(msg, attachment);
       await writeTask(task);
+      console.log(`task ${task.id}: создана (claimed)`);
       if (decision.remindTaskId) {
         await enqueue({
           chatId: cfg.chatId,

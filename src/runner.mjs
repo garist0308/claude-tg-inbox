@@ -147,7 +147,7 @@ export async function runOneTask({ task, cfg, botApi, spawnImpl = defaultSpawn }
 
   const isClassifying = task.pendingAmbiguous != null;
   const prompt = isClassifying
-    ? buildClassifyPrompt(task.pendingAmbiguous.message.text, cfg)
+    ? buildClassifyPrompt(task.pendingAmbiguous, cfg)
     : buildTaskPrompt(task, cfg);
 
   const args = ['-p', prompt, '--output-format', 'json', '--model', cfg.model,

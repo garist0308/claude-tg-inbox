@@ -388,7 +388,14 @@ async function main() {
   console.log(`daemon: замок ${lock.path}, pid ${process.pid}`);
 
   const botApi = createBotApi({ token: cfg.botToken });
-  const me = await botApi.getMe();
+  let me;
+  try {
+    me = await botApi.getMe();
+  } catch (err) {
+    // Проверяем токен до первой задачи, а не в середине работы, и говорим
+    // человеку, куда смотреть: «Unauthorized» само по себе ничего не объясняет.
+    throw new Error(`не представился Telegram (getMe): ${err.message}. Проверь botToken в config.json и сеть.`);
+  }
   console.log(`daemon: бот @${me.username} (id ${me.id}) на связи`);
   if (!me.canReadAllGroupMessages) {
     // Это ровно тот случай, который выглядит как «демон умер»: бот видит

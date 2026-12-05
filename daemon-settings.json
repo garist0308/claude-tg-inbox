@@ -3,6 +3,7 @@
     "PreToolUse": [
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },
       { "matcher": "Edit", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },
+      { "matcher": "MultiEdit", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },
       { "matcher": "Write", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },
       { "matcher": "NotebookEdit", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },
       { "matcher": "Read", "hooks": [{ "type": "command", "command": "node /Users/misha/Desktop/Projects/claude-tg-inbox/hooks/pre-tool-use.mjs" }] },

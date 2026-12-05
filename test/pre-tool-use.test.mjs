@@ -338,6 +338,55 @@ test('denies a NotebookEdit outside repoPath by notebook_path too', () => {
   assert.equal(d.decision, 'deny');
 });
 
+test('MultiEdit is contained like Edit and Write', () => {
+  // Без этого MultiEdit проваливался в общий allow и писал куда угодно.
+  assert.equal(decide({ tool_name: 'MultiEdit', tool_input: { file_path: '/etc/hosts' } }, ctx).decision, 'deny');
+  assert.equal(
+    decide({ tool_name: 'MultiEdit', tool_input: { file_path: '/Users/misha/Desktop/Projects/myagent/a.js' } }, ctx).decision,
+    'allow',
+  );
+});
+
+// --- ещё обходы, найденные самопроверкой ------------------------------------
+
+test('denies a write whose target hides in -t/--target-directory', () => {
+  denies('cp -t ~/ src/a');
+  denies('cp --target-directory=/Users/misha src/a');
+  // Неразличимая цель — тоже отказ, а не догадка.
+  denies('install -d ~/evil');
+  allows('cp -t src/sub src/a.txt');
+});
+
+test('denies a git alias that smuggles rm, and find/xargs variations', () => {
+  denies("git -c alias.x='!rm -rf ~' x");
+  denies('git difftool -x rm');
+  denies('xargs -I{} rm {}');
+  denies('yes | rm -ri src');
+});
+
+test('denies truncation and trap tricks', () => {
+  denies(': > ~/.zshrc');
+  denies('exec > ~/.zshrc');
+  denies('trap "rm -rf ~" EXIT');
+  denies('touch -- ~/.zshrc');
+});
+
+test('allows the real tg-say invocation, with its absolute path and its flags', async () => {
+  // Если бы хук это запрещал, сессия вообще не могла бы говорить в группу.
+  const { TG_SAY_PATH } = await import('../src/prompt.mjs');
+  allows(`node ${TG_SAY_PATH} "готово, запушить?"`);
+  allows(`node ${TG_SAY_PATH} "вопрос" --reply-to 42`);
+});
+
+test('the daemon state directory is closed, but this repository is not', () => {
+  const withConfig = { ...ctx, configPath: '/Users/misha/.claude-tg/config.json' };
+  denies('cat ~/.claude-tg', withConfig);
+  denies('ls ~/.claude-tg/', withConfig);
+  denies('cat /Users/misha/.claude-tg/offset.json', withConfig);
+  // claude-tg-inbox начинается с тех же букв, но это другой каталог.
+  allows('cat /Users/misha/Desktop/Projects/claude-tg-inbox/src/daemon.mjs', withConfig);
+});
+
 // --- I11: личный аккаунт и токен бота --------------------------------------
 
 test('denies telegram_send_message unconditionally', () => {

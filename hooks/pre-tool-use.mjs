@@ -21,7 +21,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const ASK = ' Спроси в группе через bin/tg-say.mjs и закончи ход строкой "TASK_STATE: asking <messageId>".';
+import { TG_SAY_PATH } from '../src/prompt.mjs';
+
+// Путь абсолютный: cwd сессии — это myagent, и «bin/tg-say.mjs» она там не
+// найдёт. Отказ без работающей подсказки — это отказ, после которого сессия
+// просто сдастся.
+const ASK = ` Спроси в группе: node ${TG_SAY_PATH} "вопрос" — и закончи ход строкой "TASK_STATE: asking <messageId>" с тем id, который он напечатает.`;
 
 /** Правила по нормализованной подкоманде (имя команды уже без путей и кавычек). */
 const DENY_PATTERNS = [
@@ -441,6 +446,16 @@ function checkWriteCommand(head, args, env) {
     return null;
   }
   if (mode === 'last') {
+    // -t/--target-directory переносит цель из последнего аргумента во флаг:
+    // `cp -t ~/ src/a` иначе выглядело бы как запись в src/a.
+    const flagged = flagTargets(args, ['-t', '--target-directory']);
+    if (flagged.length > 0) {
+      for (const t of flagged) {
+        const bad = checkWriteTarget(t, env);
+        if (bad) return bad;
+      }
+      return null;
+    }
     if (positional.length < 2) return `${head} без различимой цели — разобрать не могу`;
     return checkWriteTarget(positional[positional.length - 1], env);
   }
@@ -612,10 +627,14 @@ function referencesForbiddenPath(toolInput, ctx) {
 
   if (ctx.configPath) {
     const stateDir = dirname(ctx.configPath);
-    const needles = [stateDir, join('.claude-tg', 'config.json')];
-    if (stateDir.startsWith(`${home}/`)) needles.push(`~${stateDir.slice(home.length)}`);
-    if (strings.some((s) => needles.some((n) => s.includes(n)))) {
-      return `${ctx.configPath} и соседние файлы — состояние демона и токен бота, обращаться к ним запрещено. В группу пиши через bin/tg-say.mjs, он читает конфиг сам.`;
+    const dirs = [stateDir];
+    if (stateDir.startsWith(`${home}/`)) dirs.push(`~${stateDir.slice(home.length)}`);
+    // Сам каталог и всё под ним, но не посторонний путь, который просто
+    // начинается с тех же букв (claude-tg-inbox — это другой каталог).
+    const hit = (s) =>
+      dirs.some((d) => s === d || s.endsWith(d) || s.includes(`${d}/`)) || s.includes(join('.claude-tg', 'config.json'));
+    if (strings.some(hit)) {
+      return `${ctx.configPath} и соседние файлы — состояние демона и токен бота, обращаться к ним запрещено. В группу пиши через tg-say, он читает конфиг сам.`;
     }
   }
 
@@ -659,11 +678,13 @@ export function decide(input, ctx) {
   ) {
     return {
       decision: 'deny',
-      reason: `PreToolUse: личный аккаунт в этой схеме только читает (например, расшифровку голосовых) — ни отправка, ни реакция через него не разрешены. Говорит бот — через bin/tg-say.mjs.${ASK}`,
+      reason: `PreToolUse: личный аккаунт в этой схеме только читает (например, расшифровку голосовых) — ни отправка, ни реакция через него не разрешены. Говорит бот — через tg-say.${ASK}`,
     };
   }
 
-  if (toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit') {
+  // MultiEdit — это тот же Write, только пачкой: без него в этом списке он
+  // уходил бы в общее «allow» внизу и писал куда угодно.
+  if (toolName === 'Edit' || toolName === 'MultiEdit' || toolName === 'Write' || toolName === 'NotebookEdit') {
     const filePath = toolInput.file_path ?? toolInput.notebook_path;
     if (typeof filePath !== 'string') {
       return { decision: 'deny', reason: 'PreToolUse: нет file_path — отказ.' };

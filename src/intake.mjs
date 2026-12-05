@@ -126,8 +126,19 @@ export async function runIntakeOnce({ botApi, cfg }) {
       continue;
     }
 
+    // Задача, к которой classify отнёс сообщение, могла исчезнуть между
+    // listTasks и этим местом (руками поправили, диск подвёл). Без проверки
+    // дальше был бы TypeError, а offset бы не сдвинулся — и приём вставал бы
+    // на этом сообщении навсегда.
+    const target = decision.taskId ? await readTask(decision.taskId) : null;
+    if (decision.taskId && target === null) {
+      console.error(`intake: задача ${decision.taskId} исчезла, сообщение ${msg.messageId} пропускаю`);
+      await writeOffset(raw.update_id + 1);
+      continue;
+    }
+
     if (decision.action === 'reply') {
-      const task = await readTask(decision.taskId);
+      const task = target;
       // task.text не трогаем: это постановка задачи, а не последнее сказанное
       // слово. Ответ уезжает в replies, иначе «почини кнопку» превратилось бы
       // в «да» и сессия получила бы задачу «да».
@@ -140,7 +151,7 @@ export async function runIntakeOnce({ botApi, cfg }) {
       });
       console.log(`intake: сообщение ${msg.messageId} — ответ на вопрос по задаче ${task.id}`);
     } else if (decision.action === 'album') {
-      const task = await readTask(decision.taskId);
+      const task = target;
       await updateTask(task, {
         text: msg.text && !task.text ? msg.text : task.text,
         attachments: appendAttachment(task, attachment),
@@ -149,7 +160,7 @@ export async function runIntakeOnce({ botApi, cfg }) {
       });
       console.log(`intake: сообщение ${msg.messageId} — часть альбома задачи ${task.id}`);
     } else if (decision.action === 'ambiguous') {
-      const task = await readTask(decision.taskId);
+      const task = target;
       await updateTask(task, { pendingAmbiguous: { message: msg, attachment } });
       console.log(`intake: сообщение ${msg.messageId} — непонятно, ответ или новая задача; решит сессия задачи ${task.id}`);
     } else {

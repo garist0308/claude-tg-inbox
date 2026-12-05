@@ -238,3 +238,33 @@ test('a reminder is enqueued when classify returns remindTaskId', async () => {
   const task2 = await readTask('2');
   assert.equal(task2.state, 'claimed');
 });
+
+test('a message aimed at a task file that vanished is skipped, not retried forever', async () => {
+  // Файл задачи исчезает ровно между listTasks (classify уже решил «reply») и
+  // чтением задачи — качаем вложение, вот и окно. Без проверки тут был бы
+  // TypeError, offset не сдвинулся бы, и приём встал бы на этом сообщении
+  // навсегда.
+  const { writeTask } = await import('../src/store.mjs');
+  const { TASKS_DIR } = await import('../src/paths.mjs');
+  const { rmSync } = await import('node:fs');
+  await writeTask(askingTask());
+
+  const update = {
+    update_id: 2,
+    message: {
+      message_id: 2, chat: { id: CHAT }, from: { id: OWNER }, date: 1,
+      reply_to_message: { message_id: 99 }, photo: [{ file_id: 'p1', file_size: 10 }],
+    },
+  };
+  const bot = fakeBotApi({ updates: [update] });
+  const realDownload = bot.downloadFile;
+  bot.downloadFile = async (...args) => {
+    rmSync(join(TASKS_DIR, '1.json'), { force: true });
+    return realDownload(...args);
+  };
+
+  await runIntakeOnce({ botApi: bot, cfg });
+
+  assert.equal(await readOffset(), 3);
+  assert.equal(await readTask('2'), null); // задачу из этого сообщения не создаём
+});

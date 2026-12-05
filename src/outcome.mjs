@@ -13,7 +13,14 @@ export function parseFinalMarker(resultText) {
     const m = lines[i].match(/^TASK_STATE:\s*(\S+)(?:\s+(.*))?$/);
     if (!m) continue;
     const [, state, rest] = m;
-    if (state === 'asking') return { state: 'asking', askMessageId: rest?.trim() };
+    if (state === 'asking') {
+      const askMessageId = rest?.trim() ?? '';
+      // asking без messageId — не «ждём ответа», а сломанный маркер: реплай
+      // сопоставить не с чем (classify ищет задачу по askMessageId), и задача
+      // провисела бы до таймаута ожидания. Честнее сразу признать неудачу.
+      if (askMessageId === '') return { state: 'failed', reason: 'маркер asking без messageId' };
+      return { state: 'asking', askMessageId };
+    }
     if (state === 'failed') return { state: 'failed', reason: rest?.trim() ?? '' };
     if (state === 'done') return { state: 'done' };
     if (state === 'new_task') return { state: 'new_task' };

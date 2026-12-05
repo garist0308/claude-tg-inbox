@@ -27,6 +27,7 @@ const API_ORIGIN = 'https://api.telegram.org';
 /**
  * @typedef {object} BotApi
  * @property {(offset: number, timeoutSec: number) => Promise<RawUpdate[]>} getUpdates
+ * @property {() => Promise<{ id: number, username: string, canReadAllGroupMessages: boolean }>} getMe
  * @property {(chatId: number, text: string, opts?: { replyToMessageId?: string }) => Promise<{ messageId: string }>} sendMessage
  * @property {(chatId: number, messageId: string, emoji: string|null) => Promise<void>} setMessageReaction
  * @property {(fileId: string) => Promise<{ filePath: string, fileSize: number|null }>} getFile
@@ -54,12 +55,19 @@ export function createBotApi({ token, fetchImpl = fetch }) {
    * @returns {Promise<any>} Поле result из ответа.
    * @throws {Error} с description от Telegram на ok: false.
    */
-  async function call(method, payload) {
-    const response = await fetchImpl(`${API_ORIGIN}/bot${token}/${method}`, {
+  async function call(method, payload, opts = {}) {
+    const init = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    };
+    // Таймаут нужен не для скорости, а против полуоткрытого соединения: после
+    // сна ноутбука TCP-сессия к Telegram может остаться «живой» для нас и
+    // мёртвой для них, и тогда ожидание ответа длится вечно, а цикл приёма
+    // стоит молча.
+    if (opts.timeoutMs) init.signal = AbortSignal.timeout(opts.timeoutMs);
+
+    const response = await fetchImpl(`${API_ORIGIN}/bot${token}/${method}`, init);
 
     let data;
     try {
@@ -86,7 +94,30 @@ export function createBotApi({ token, fetchImpl = fetch }) {
      * @returns {Promise<RawUpdate[]>}
      */
     async getUpdates(offset, timeoutSec) {
-      return call('getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message'] });
+      return call(
+        'getUpdates',
+        { offset, timeout: timeoutSec, allowed_updates: ['message'] },
+        // Запас в 10 секунд над самим long polling'ом: Telegram обязан
+        // ответить к концу timeout, и всё, что дольше, — уже не ожидание, а
+        // зависшее соединение.
+        { timeoutMs: (timeoutSec + 10) * 1000 },
+      );
+    },
+
+    /**
+     * Кто мы. Нужен на старте: проверить токен до первой задачи и заодно
+     * увидеть can_read_all_group_messages — это и есть выключенный Privacy
+     * Mode, без которого бот не видит обычных сообщений и выглядит мёртвым.
+     *
+     * @returns {Promise<{ id: number, username: string, canReadAllGroupMessages: boolean }>}
+     */
+    async getMe() {
+      const result = await call('getMe', {}, { timeoutMs: 30000 });
+      return {
+        id: result.id,
+        username: result.username,
+        canReadAllGroupMessages: Boolean(result.can_read_all_group_messages),
+      };
     },
 
     /**

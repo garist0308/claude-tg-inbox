@@ -149,6 +149,42 @@ export async function writeTask(task) {
 }
 
 /**
+ * Записывает задачу, перечитав её с диска прямо перед записью и наложив сверху
+ * только переданные поля.
+ *
+ * Зачем так: приём и раннер работают одновременно, и объект задачи, который
+ * раннер держит в руках всё время сессии claude -p (а это до получаса), к
+ * моменту записи уже устарел — приём мог успеть дописать в неё часть альбома
+ * или вложение. Полная запись такого объекта затёрла бы чужие правки; запись
+ * «только своих полей» поверх свежей копии — нет.
+ *
+ * Заодно единственное место, где видно смену состояния, — поэтому здесь же её
+ * и логируем.
+ *
+ * @param {Task} task Задача как её видит вызывающий (запасная база, если файла нет).
+ * @param {Partial<Task>} fields Поля, за которые отвечает вызывающий.
+ * @returns {Promise<Task>} Слитая задача — ровно то, что легло на диск.
+ */
+export async function updateTask(task, fields) {
+  let fresh = null;
+  try {
+    fresh = await readTask(task.id);
+  } catch (err) {
+    // Битый файл задачи: пишем поверх из того, что есть в памяти, — это
+    // лучше, чем уронить раннер на полпути и потерять итог сессии.
+    console.error(`updateTask ${task.id}: не смог перечитать файл (${err.message}), пишу поверх`);
+  }
+  const base = fresh ?? task;
+  const merged = { ...base, ...fields };
+  if (fields.state !== undefined && fields.state !== base.state) {
+    console.log(`task ${task.id}: ${base.state} → ${fields.state}`);
+  }
+  merged.updatedAt = new Date().toISOString();
+  await atomicWriteJson(taskPath(merged.id), merged);
+  return merged;
+}
+
+/**
  * Все задачи, по порядку создания (readdir порядок не гарантирует, а поведение
  * демона не должно от него зависеть).
  *

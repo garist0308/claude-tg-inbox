@@ -65,16 +65,34 @@ launchctl load ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
 
 ## Отладка без launchd
 
+Сначала выгрузи службу — иначе два демона будут разбирать одни и те же задачи
+из `~/.claude-tg/`, и вторая копия просто откажется стартовать (замок
+`~/.claude-tg/daemon.pid`):
+
 ```bash
+launchctl unload ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
 node src/daemon.mjs
 ```
 
-Висит в терминале, логи — прямо в stdout/stderr.
+Висит в терминале, логи — прямо в stdout/stderr. Ctrl+C останавливает честно:
+убивает сессию `claude -p`, снимает `caffeinate`, помечает текущую задачу
+неудачной. Закончил отладку — верни службу:
+
+```bash
+launchctl load ~/Library/LaunchAgents/com.misha.claude-tg-inbox.plist
+```
 
 ## Конфигурация
 
 Все числа — в `~/.claude-tg/config.json`: `pollingTimeoutSec`, `taskTimeoutSec`,
 `maxTurns`, `dailyTaskLimit`, `maxFileMb`, `model`. Поменял — перезапусти демон.
+
+Необязательные, со значениями по умолчанию (в файле их может не быть):
+
+| Поле | По умолчанию | Что делает |
+| --- | --- | --- |
+| `askTimeoutSec` | `86400` (сутки) | сколько ждать ответа на вопрос, прежде чем закрыть задачу и напомнить в чат |
+| `maxTaskAttempts` | `3` | сколько раз поднимать одну задачу (перезапуск демона на середине тоже считается попыткой) |
 
 ## Безопасность
 

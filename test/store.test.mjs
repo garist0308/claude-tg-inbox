@@ -18,7 +18,7 @@ process.on('exit', () => rmSync(HOME, { recursive: true, force: true }));
 // paths.mjs вычисляет каталоги один раз при загрузке, поэтому импортируем
 // модули только после подмены env — статический import отработал бы раньше.
 const { CONFIG_PATH, OFFSET_PATH, TASKS_DIR, HOME: PATHS_HOME } = await import('../src/paths.mjs');
-const { atomicWriteJson, listTasks, readJson, readOffset, readTask, writeOffset, writeTask } =
+const { atomicWriteJson, listTasks, readJson, readOffset, readTask, updateTask, writeOffset, writeTask } =
   await import('../src/store.mjs');
 const { loadConfig } = await import('../src/config.mjs');
 
@@ -68,6 +68,40 @@ function sampleTask(over = {}) {
     ...over,
   };
 }
+
+test('updateTask writes only its own fields over the copy that is on disk', async () => {
+  // Так теряется правка: раннер держит задачу всю сессию (до получаса), за это
+  // время приём дописывает в неё часть альбома, и полная запись устаревшего
+  // объекта затёрла бы её.
+  const stale = sampleTask();
+  await writeTask(stale);
+  const fresh = await readTask('42');
+  fresh.messageIds = ['42', '43'];
+  fresh.attachments = [{ path: '/tmp/a.jpg', kind: 'photo' }];
+  await writeTask(fresh);
+
+  const merged = await updateTask(stale, { state: 'done', sessionId: 's1' });
+
+  assert.equal(merged.state, 'done');
+  assert.equal(merged.sessionId, 's1');
+  assert.deepEqual(merged.messageIds, ['42', '43']);
+  assert.deepEqual(merged.attachments, [{ path: '/tmp/a.jpg', kind: 'photo' }]);
+  const onDisk = await readTask('42');
+  assert.deepEqual(onDisk.messageIds, ['42', '43']);
+  assert.equal(onDisk.state, 'done');
+});
+
+test('updateTask falls back to the in-memory task when there is no file yet', async () => {
+  const merged = await updateTask(sampleTask(), { state: 'running' });
+  assert.equal(merged.state, 'running');
+  assert.equal((await readTask('42')).text, 'почини тесты');
+});
+
+test('updateTask restamps updatedAt', async () => {
+  await writeTask(sampleTask());
+  const merged = await updateTask(sampleTask(), { state: 'running' });
+  assert.notEqual(merged.updatedAt, '2026-12-03T10:00:00.000Z');
+});
 
 test('paths puts every state file under CLAUDE_TG_HOME', () => {
   assert.equal(PATHS_HOME, HOME);

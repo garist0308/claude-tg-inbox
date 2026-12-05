@@ -31,6 +31,7 @@ function fakeFetch(...responses) {
       url: String(url),
       method: init.method,
       headers: init.headers,
+      signal: init.signal,
       json: init.body === undefined ? null : JSON.parse(init.body),
     });
     return responses[Math.min(i++, responses.length - 1)]();
@@ -57,6 +58,42 @@ test('getUpdates posts offset and timeout, returns result array', async () => {
   assert.equal(calls[0].headers['content-type'], 'application/json');
   assert.deepEqual(calls[0].json, { offset: 42, timeout: 30, allowed_updates: ['message'] });
   assert.deepEqual(updates, [{ update_id: 7 }, { update_id: 8 }]);
+});
+
+test('getUpdates passes an abort signal so a half-open socket cannot hang the intake loop', async () => {
+  // После сна ноутбука соединение к Telegram бывает живым для нас и мёртвым
+  // для них: без таймаута ожидание ответа длится вечно, и приём встаёт молча.
+  const { calls, fetchImpl } = fakeFetch(okJson([]));
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+
+  await api.getUpdates(0, 30);
+
+  assert.ok(calls[0].signal instanceof AbortSignal);
+  assert.equal(calls[0].signal.aborted, false);
+});
+
+test('getMe returns the bot identity and whether Privacy Mode is off', async () => {
+  const { calls, fetchImpl } = fakeFetch(
+    okJson({ id: 42, is_bot: true, username: 'misha_tg_claude_bot', can_read_all_group_messages: true }),
+  );
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+
+  const me = await api.getMe();
+
+  assert.equal(calls[0].url, `${API}/getMe`);
+  assert.deepEqual(me, { id: 42, username: 'misha_tg_claude_bot', canReadAllGroupMessages: true });
+});
+
+test('getMe reports a missing can_read_all_group_messages as false', async () => {
+  const { fetchImpl } = fakeFetch(okJson({ id: 42, username: 'bot' }));
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+  assert.equal((await api.getMe()).canReadAllGroupMessages, false);
+});
+
+test('getMe throws on a bad token so the daemon fails at startup, not mid-task', async () => {
+  const { fetchImpl } = fakeFetch(failJson('Unauthorized', 401));
+  const api = createBotApi({ token: TOKEN, fetchImpl });
+  await assert.rejects(() => api.getMe(), { message: 'Unauthorized' });
 });
 
 test('sendMessage returns the new messageId as a string', async () => {

@@ -21,9 +21,20 @@ import { CONFIG_PATH } from './paths.mjs';
  * @property {number} dailyTaskLimit  Сколько задач в сутки демон соглашается взять.
  * @property {string} model           Модель для claude -p, например 'opus'.
  * @property {number} maxFileMb       Потолок размера вложения, которое скачиваем.
+ * @property {number} [askTimeoutSec] Сколько ждать ответа на вопрос, прежде чем
+ *   закрыть задачу неудачей. Необязательное, по умолчанию сутки
+ *   (DEFAULT_ASK_TIMEOUT_SEC в daemon.mjs). Отдельное от taskTimeoutSec
+ *   сознательно: тот отмеряет работу процесса, а этот — терпение человека, и
+ *   полчаса для ответа из телефона — не тот масштаб.
+ * @property {number} [maxTaskAttempts] Сколько раз поднимать одну задачу,
+ *   прежде чем признать её неудачной. Необязательное, по умолчанию 3.
  */
 
-/** Обязательные поля и их типы. Форма — ровно как у настоящего config.json. */
+/**
+ * Обязательные поля и их типы. Форма — ровно как у настоящего config.json.
+ * Необязательные (askTimeoutSec, maxTaskAttempts) сюда не входят специально:
+ * у них есть значения по умолчанию, и существующий config.json менять не надо.
+ */
 const SCHEMA = {
   botToken: 'string',
   botUsername: 'string',

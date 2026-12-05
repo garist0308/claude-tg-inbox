@@ -11,6 +11,15 @@ test('parseFinalMarker reads an asking marker with its message id', () => {
   assert.deepEqual(parseFinalMarker('вопрос\nTASK_STATE: asking 12345'), { state: 'asking', askMessageId: '12345' });
 });
 
+test('an asking marker without a message id is a failure, not a silent wait', () => {
+  // Реплай сопоставляется с задачей по askMessageId, так что «asking» без id —
+  // это задача, которая не дождётся ответа никогда.
+  const marker = parseFinalMarker('вопрос\nTASK_STATE: asking');
+  assert.equal(marker.state, 'failed');
+  assert.match(marker.reason, /messageId/);
+  assert.equal(parseFinalMarker('TASK_STATE: asking   ').state, 'failed');
+});
+
 test('parseFinalMarker reads a failed marker with its reason text', () => {
   assert.deepEqual(parseFinalMarker('TASK_STATE: failed не нашёл файл'), { state: 'failed', reason: 'не нашёл файл' });
 });
